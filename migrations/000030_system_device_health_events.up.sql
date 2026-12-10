@@ -1,0 +1,22 @@
+CREATE TABLE IF NOT EXISTS system_device_health_events (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    alert_id BIGINT UNSIGNED NOT NULL,
+    alert_type VARCHAR(50) NOT NULL,
+    event_type ENUM('opened', 'repeated', 'acknowledged', 'resolved') NOT NULL,
+    state ENUM('open', 'acknowledged', 'resolved') NOT NULL,
+    severity ENUM('low', 'medium', 'high', 'critical') NOT NULL,
+    title VARCHAR(200) NOT NULL,
+    message TEXT NOT NULL,
+    source VARCHAR(100) NOT NULL,
+    resource_type VARCHAR(50) NOT NULL,
+    resource_id BIGINT UNSIGNED NOT NULL,
+    acknowledged_by BIGINT UNSIGNED NULL,
+    occurred_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (alert_id) REFERENCES system_alerts(id) ON DELETE CASCADE,
+    FOREIGN KEY (acknowledged_by) REFERENCES users(id) ON DELETE SET NULL,
+    INDEX idx_system_device_health_events_alert_id (alert_id),
+    INDEX idx_system_device_health_events_resource_time (resource_type, resource_id, occurred_at, id),
+    INDEX idx_system_device_health_events_state (state),
+    INDEX idx_system_device_health_events_severity (severity)
+);

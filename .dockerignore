@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+secrets
+data
+bin
+dist
+coverage*
+*.log
+*.tmp
+*.test

@@ -1,0 +1,57 @@
+services:
+  mysql:
+    image: mysql:8.0
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?set MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER:?set MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD}
+    ports:
+      - "127.0.0.1:${VMS_DATABASE_MYSQL_HOST_PORT:-3306}:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping --protocol=TCP --host=127.0.0.1 --user=root --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.migrate
+    depends_on:
+      mysql:
+        condition: service_healthy
+    command:
+      - -path=/migrations
+      - -database=${MIGRATION_DATABASE_URL:?set MIGRATION_DATABASE_URL}
+      - up
+
+  vms-database:
+    build:
+      context: .
+      target: runtime
+      args:
+        GOPROXY: ${VMS_DATABASE_BUILD_GOPROXY:-https://proxy.golang.org,direct}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - path: ${VMS_DATABASE_RUNTIME_ENV_FILE:-.env.runtime}
+        required: false
+    environment:
+      MYSQL_DSN: ${MYSQL_DSN:?set MYSQL_DSN}
+      GRPC_PORT: "50051"
+      METRICS_PORT: "9101"
+    ports:
+      - "127.0.0.1:${VMS_DATABASE_GRPC_HOST_PORT:-50051}:50051"
+      - "127.0.0.1:${VMS_DATABASE_METRICS_HOST_PORT:-9101}:9101"
+
+volumes:
+  mysql-data:

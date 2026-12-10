@@ -1,0 +1,22 @@
+CREATE TABLE IF NOT EXISTS system_device_health_snapshots (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    resource_type VARCHAR(32) NOT NULL,
+    resource_id BIGINT UNSIGNED NOT NULL,
+    name VARCHAR(150) NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    snapshot_source VARCHAR(32) NOT NULL,
+    manufacturer VARCHAR(100) NULL,
+    model VARCHAR(100) NULL,
+    serial_number VARCHAR(100) NULL,
+    firmware_version VARCHAR(100) NULL,
+    dvr_id BIGINT UNSIGNED NULL,
+    channel INT UNSIGNED NULL,
+    recording_enabled TINYINT(1) NULL,
+    streaming_enabled TINYINT(1) NULL,
+    continuous_stream_enabled TINYINT(1) NULL,
+    captured_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_system_device_health_snapshots_resource (resource_type, resource_id),
+    INDEX idx_system_device_health_snapshots_captured_at (captured_at)
+);

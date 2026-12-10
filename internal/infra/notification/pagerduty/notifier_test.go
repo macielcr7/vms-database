@@ -1,0 +1,515 @@
+package pagerduty
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	domainsystem "github.com/macielcr7/vms-database/internal/domain/entity/system"
+)
+
+type observerSpy struct {
+	mu      sync.Mutex
+	actions []string
+	status  []string
+}
+
+func (o *observerSpy) ObserveAlertPagerDuty(action string, status string, _ time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.actions = append(o.actions, action)
+	o.status = append(o.status, status)
+}
+
+type stateRepoSpy struct {
+	mu    sync.Mutex
+	state domainsystem.AlertNotificationState
+	found bool
+	err   error
+}
+
+func (s *stateRepoSpy) FindNotificationState(_ context.Context, _ uint64, _ string) (domainsystem.AlertNotificationState, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state, s.found, s.err
+}
+
+func (s *stateRepoSpy) UpsertNotificationState(_ context.Context, p domainsystem.AlertNotificationStateUpsertParams) (domainsystem.AlertNotificationState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	notificationCount := uint64(1)
+	if s.state.NotificationCount > 0 {
+		notificationCount = s.state.NotificationCount + 1
+	}
+	remoteResourceID := s.state.RemoteResourceID
+	remoteResourceURL := s.state.RemoteResourceURL
+	s.state = domainsystem.AlertNotificationState{
+		AlertID:              p.AlertID,
+		Channel:              p.Channel,
+		LastNotifiedSeverity: p.Severity,
+		LastNotifiedAt:       p.NotifiedAt,
+		NotificationCount:    notificationCount,
+		RemoteResourceID:     remoteResourceID,
+		RemoteResourceURL:    remoteResourceURL,
+	}
+	s.found = true
+	return s.state, nil
+}
+
+func (s *stateRepoSpy) SetNotificationStateRemoteResource(_ context.Context, p domainsystem.AlertNotificationStateRemoteResourceParams) (domainsystem.AlertNotificationState, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return domainsystem.AlertNotificationState{}, false, s.err
+	}
+	if !s.found {
+		return domainsystem.AlertNotificationState{}, false, nil
+	}
+	s.state.AlertID = p.AlertID
+	s.state.Channel = p.Channel
+	s.state.RemoteResourceID = ptrString(p.RemoteResourceID)
+	if strings.TrimSpace(p.RemoteResourceURL) != "" {
+		s.state.RemoteResourceURL = ptrString(p.RemoteResourceURL)
+	}
+	return s.state, true, nil
+}
+
+func TestNotifier_DeliversTriggerPayload(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		payload map[string]any
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode err=%v", err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	notifier, err := New(Config{
+		Enabled:      true,
+		EventsAPIURL: server.URL,
+		RoutingKey:   "pd-routing-key",
+		Timeout:      time.Second,
+		QueueSize:    1,
+		AlertURLBase: "https://ops.example.com/system/alerts",
+		RunbookURL:   "https://ops.example.com/runbooks/vms",
+		StateStore:   &stateRepoSpy{},
+	}, &observerSpy{})
+	if err != nil {
+		t.Fatalf("New() err=%v", err)
+	}
+
+	notifier.NotifyAlertOpened(context.Background(), domainsystem.Alert{
+		ID:        7,
+		AlertType: "CONVERSION_FAILED",
+		Severity:  domainsystem.AlertSeverityHigh,
+		Title:     "Conversion failed",
+		Message:   "retry exhausted",
+		Source:    "vms-convert",
+		CreatedAt: time.Unix(100, 0),
+		UpdatedAt: time.Unix(101, 0),
+	})
+
+	if err := notifier.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() err=%v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if payload["event_action"] != "trigger" {
+		t.Fatalf("event_action=%v", payload["event_action"])
+	}
+	if payload["dedup_key"] != "system-alert:7" {
+		t.Fatalf("dedup_key=%v", payload["dedup_key"])
+	}
+	if payload["routing_key"] != "pd-routing-key" {
+		t.Fatalf("routing_key=%v", payload["routing_key"])
+	}
+	if payload["client_url"] != "https://ops.example.com/system/alerts/7" {
+		t.Fatalf("client_url=%v", payload["client_url"])
+	}
+	links, ok := payload["links"].([]any)
+	if !ok || len(links) != 2 {
+		t.Fatalf("links=%v", payload["links"])
+	}
+}
+
+func TestNotifier_DeliversResolveOnlyWhenPreviouslyDelivered(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		actions []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode err=%v", err)
+		}
+		mu.Lock()
+		actions = append(actions, payload["event_action"].(string))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	notifier, err := New(Config{
+		Enabled:      true,
+		EventsAPIURL: server.URL,
+		RoutingKey:   "pd-routing-key",
+		Timeout:      time.Second,
+		QueueSize:    2,
+		StateStore:   &stateRepoSpy{found: true},
+	}, &observerSpy{})
+	if err != nil {
+		t.Fatalf("New() err=%v", err)
+	}
+
+	notifier.NotifyAlertResolved(context.Background(), domainsystem.Alert{ID: 9, AlertType: "DVR_OFFLINE"})
+	if err := notifier.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() err=%v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(actions) != 1 || actions[0] != "resolve" {
+		t.Fatalf("actions=%v", actions)
+	}
+}
+
+func TestNotifier_SkipsResolveWhenNeverDelivered(t *testing.T) {
+	observer := &observerSpy{}
+	notifier, err := New(Config{
+		Enabled:    true,
+		RoutingKey: "pd-routing-key",
+		StateStore: &stateRepoSpy{found: false},
+	}, observer)
+	if err != nil {
+		t.Fatalf("New() err=%v", err)
+	}
+
+	notifier.NotifyAlertResolved(context.Background(), domainsystem.Alert{ID: 10, AlertType: "DVR_OFFLINE"})
+	if err := notifier.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() err=%v", err)
+	}
+
+	observer.mu.Lock()
+	defer observer.mu.Unlock()
+	if len(observer.actions) != 1 || observer.actions[0] != "resolve" || observer.status[0] != "skipped" {
+		t.Fatalf("actions=%v status=%v", observer.actions, observer.status)
+	}
+}
+
+func TestNotifier_DeliversAcknowledgeOnlyWhenPreviouslyDelivered(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		actions []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode err=%v", err)
+		}
+		mu.Lock()
+		actions = append(actions, payload["event_action"].(string))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	notifier, err := New(Config{
+		Enabled:      true,
+		EventsAPIURL: server.URL,
+		RoutingKey:   "pd-routing-key",
+		Timeout:      time.Second,
+		QueueSize:    2,
+		StateStore:   &stateRepoSpy{found: true},
+	}, &observerSpy{})
+	if err != nil {
+		t.Fatalf("New() err=%v", err)
+	}
+
+	notifier.NotifyAlertAcknowledged(context.Background(), domainsystem.Alert{ID: 11, AlertType: "DVR_OFFLINE"})
+	if err := notifier.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() err=%v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(actions) != 1 || actions[0] != "acknowledge" {
+		t.Fatalf("actions=%v", actions)
+	}
+}
+
+func TestNotifier_SkipsAcknowledgeWhenNeverDelivered(t *testing.T) {
+	observer := &observerSpy{}
+	notifier, err := New(Config{
+		Enabled:    true,
+		RoutingKey: "pd-routing-key",
+		StateStore: &stateRepoSpy{found: false},
+	}, observer)
+	if err != nil {
+		t.Fatalf("New() err=%v", err)
+	}
+
+	notifier.NotifyAlertAcknowledged(context.Background(), domainsystem.Alert{ID: 12, AlertType: "DVR_OFFLINE"})
+	if err := notifier.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() err=%v", err)
+	}
+
+	observer.mu.Lock()
+	defer observer.mu.Unlock()
+	if len(observer.actions) != 1 || observer.actions[0] != "acknowledge" || observer.status[0] != "skipped" {
+		t.Fatalf("actions=%v status=%v", observer.actions, observer.status)
+	}
+}
+
+func TestWebhookHandler_CorrelatesIncidentRemoteReference(t *testing.T) {
+	stateRepo := &stateRepoSpy{
+		found: true,
+		state: domainsystem.AlertNotificationState{
+			AlertID:              55,
+			Channel:              "pagerduty",
+			LastNotifiedSeverity: domainsystem.AlertSeverityCritical,
+			LastNotifiedAt:       time.Now().UTC(),
+			NotificationCount:    1,
+		},
+	}
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/incidents/PINC1/alerts" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"alerts":[{"alert_key":"system-alert:55","incident":{"id":"PINC1","html_url":"https://pagerduty.example/incidents/PINC1"}}]}`))
+	}))
+	defer apiServer.Close()
+
+	notifier, err := New(Config{
+		Enabled:        true,
+		EventsAPIURL:   apiServer.URL + "/events",
+		APIURL:         apiServer.URL,
+		APIToken:       "token",
+		WebhookEnabled: true,
+		WebhookSecret:  "secret",
+		RoutingKey:     "routing-key",
+		Timeout:        time.Second,
+		QueueSize:      1,
+		StateStore:     stateRepo,
+	}, &observerSpy{})
+	if err != nil {
+		t.Fatalf("New() err=%v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, DefaultWebhookPath, strings.NewReader(`{"event":{"event_type":"incident.triggered","data":{"id":"PINC1","html_url":"https://pagerduty.example/incidents/PINC1"}}}`))
+	req.Header.Set(webhookSecretHeaderName, "secret")
+	rec := httptest.NewRecorder()
+
+	notifier.WebhookHandler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status=%d want %d", rec.Code, http.StatusAccepted)
+	}
+	state, found, err := stateRepo.FindNotificationState(context.Background(), 55, "pagerduty")
+	if err != nil || !found {
+		t.Fatalf("FindNotificationState() found=%v err=%v", found, err)
+	}
+	if state.RemoteResourceID == nil || *state.RemoteResourceID != "PINC1" {
+		t.Fatalf("RemoteResourceID=%v", state.RemoteResourceID)
+	}
+	if state.RemoteResourceURL == nil || *state.RemoteResourceURL != "https://pagerduty.example/incidents/PINC1" {
+		t.Fatalf("RemoteResourceURL=%v", state.RemoteResourceURL)
+	}
+}
+
+func TestNotifier_AcknowledgeCreatesIncidentNoteWhenCorrelated(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		actions     []string
+		noteBodies  []string
+		fromHeaders []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		switch r.URL.Path {
+		case "/events":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode err=%v", err)
+			}
+			mu.Lock()
+			actions = append(actions, payload["event_action"].(string))
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		case "/incidents/PINC2/notes":
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			noteBodies = append(noteBodies, string(body))
+			fromHeaders = append(fromHeaders, r.Header.Get("From"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	stateRepo := &stateRepoSpy{
+		found: true,
+		state: domainsystem.AlertNotificationState{
+			AlertID:              12,
+			Channel:              "pagerduty",
+			LastNotifiedSeverity: domainsystem.AlertSeverityCritical,
+			LastNotifiedAt:       time.Now().UTC(),
+			NotificationCount:    1,
+			RemoteResourceID:     ptrString("PINC2"),
+		},
+	}
+	notifier, err := New(Config{
+		Enabled:      true,
+		EventsAPIURL: server.URL + "/events",
+		APIURL:       server.URL,
+		APIToken:     "token",
+		FromEmail:    "ops@example.com",
+		RoutingKey:   "pd-routing-key",
+		Timeout:      time.Second,
+		QueueSize:    2,
+		StateStore:   stateRepo,
+	}, &observerSpy{})
+	if err != nil {
+		t.Fatalf("New() err=%v", err)
+	}
+
+	now := time.Date(2026, time.March, 10, 19, 0, 0, 0, time.UTC)
+	notifier.NotifyAlertAcknowledged(context.Background(), domainsystem.Alert{
+		ID:             12,
+		AlertType:      "DVR_OFFLINE",
+		Severity:       domainsystem.AlertSeverityCritical,
+		Title:          "DVR offline",
+		Acknowledged:   true,
+		AcknowledgedBy: ptrUint64(99),
+		AcknowledgedAt: &now,
+		UpdatedAt:      now,
+	})
+	if err := notifier.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() err=%v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(actions) != 1 || actions[0] != "acknowledge" {
+		t.Fatalf("actions=%v", actions)
+	}
+	if len(noteBodies) != 1 {
+		t.Fatalf("noteBodies=%v", noteBodies)
+	}
+	if len(fromHeaders) != 1 || fromHeaders[0] != "ops@example.com" {
+		t.Fatalf("fromHeaders=%v", fromHeaders)
+	}
+	if !strings.Contains(noteBodies[0], "acknowledged by user #99") {
+		t.Fatalf("noteBodies=%v", noteBodies)
+	}
+}
+
+func TestNotifier_RepeatTriggerCreatesIncidentNoteWhenCorrelated(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		actions    []string
+		noteBodies []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		switch r.URL.Path {
+		case "/events":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode err=%v", err)
+			}
+			mu.Lock()
+			actions = append(actions, payload["event_action"].(string))
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		case "/incidents/PINC3/notes":
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			noteBodies = append(noteBodies, string(body))
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	stateRepo := &stateRepoSpy{
+		found: true,
+		state: domainsystem.AlertNotificationState{
+			AlertID:              21,
+			Channel:              "pagerduty",
+			LastNotifiedSeverity: domainsystem.AlertSeverityHigh,
+			LastNotifiedAt:       time.Now().UTC().Add(-time.Hour),
+			NotificationCount:    1,
+			RemoteResourceID:     ptrString("PINC3"),
+		},
+	}
+	notifier, err := New(Config{
+		Enabled:        true,
+		EventsAPIURL:   server.URL + "/events",
+		APIURL:         server.URL,
+		APIToken:       "token",
+		FromEmail:      "ops@example.com",
+		RoutingKey:     "pd-routing-key",
+		Timeout:        time.Second,
+		QueueSize:      2,
+		ReNotifyWindow: 0,
+		StateStore:     stateRepo,
+	}, &observerSpy{})
+	if err != nil {
+		t.Fatalf("New() err=%v", err)
+	}
+
+	notifier.NotifyAlertOpened(context.Background(), domainsystem.Alert{
+		ID:        21,
+		AlertType: "DVR_OFFLINE",
+		Severity:  domainsystem.AlertSeverityHigh,
+		Title:     "DVR offline",
+		Message:   "still offline",
+		UpdatedAt: time.Date(2026, time.March, 10, 20, 0, 0, 0, time.UTC),
+	})
+	if err := notifier.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() err=%v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(actions) != 1 || actions[0] != "trigger" {
+		t.Fatalf("actions=%v", actions)
+	}
+	if len(noteBodies) != 1 {
+		t.Fatalf("noteBodies=%v", noteBodies)
+	}
+	if !strings.Contains(noteBodies[0], "VMS alert re-notified.") {
+		t.Fatalf("noteBodies=%v", noteBodies)
+	}
+	if !strings.Contains(noteBodies[0], "\"content\":\"VMS alert re-notified.") {
+		t.Fatalf("noteBodies=%v", noteBodies)
+	}
+}
+
+func ptrString(value string) *string {
+	return &value
+}
+
+func ptrUint64(value uint64) *uint64 {
+	return &value
+}

@@ -1,0 +1,14 @@
+DROP TABLE IF EXISTS system_alerts;
+DROP TABLE IF EXISTS system_config;
+DROP TABLE IF EXISTS replay_sessions;
+DROP TABLE IF EXISTS recordings;
+DROP TABLE IF EXISTS recording_schedules;
+DROP TABLE IF EXISTS cameras;
+DROP TABLE IF EXISTS dvrs;
+DROP TABLE IF EXISTS idempotency_keys;
+DROP TABLE IF EXISTS user_activity_log;
+DROP TABLE IF EXISTS user_sessions;
+DROP TABLE IF EXISTS role_permissions;
+DROP TABLE IF EXISTS users;
+DROP TABLE IF EXISTS permissions;
+DROP TABLE IF EXISTS roles;

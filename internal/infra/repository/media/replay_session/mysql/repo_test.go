@@ -1,0 +1,163 @@
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"regexp"
+	"testing"
+	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	portsmedia "github.com/macielcr7/vms-database/internal/domain/repository/media"
+	mysqldb "github.com/macielcr7/vms-database/internal/infra/database/mysql"
+)
+
+func TestNew(t *testing.T) {
+	_ = New(nil)
+}
+
+func TestRepository_Create_FailsWhenCreatedAtLookupReturnsZero(t *testing.T) {
+	repo, mock, closeDB := newMockReplayRepository(t)
+	defer closeDB()
+
+	start := time.Date(2026, time.March, 20, 10, 0, 0, 0, time.UTC)
+	end := start.Add(5 * time.Minute)
+
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(`
+INSERT INTO replay_sessions (
+  camera_id, dvr_id, user_id, start_time, end_time, status, file_name, file_path, file_size, conversion_status
+) VALUES (
+  ?, ?, ?, ?, ?, 'pending', ?, ?, 0, 'pending'
+)
+`)).
+		WithArgs(
+			uint64(2),
+			uint64(1),
+			sql.NullInt64{Valid: false},
+			start,
+			end,
+			sql.NullString{Valid: false},
+			sql.NullString{Valid: false},
+		).
+		WillReturnResult(sqlmock.NewResult(24, 1))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT created_at FROM replay_sessions WHERE id = ?`)).
+		WithArgs(uint64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(time.Time{}))
+	mock.ExpectRollback()
+
+	_, err := repo.Create(context.Background(), portsmedia.ReplaySessionCreateParams{
+		DvrID:     1,
+		CameraID:  2,
+		StartTime: start,
+		EndTime:   end,
+	})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sql expectations: %v", err)
+	}
+}
+
+func TestRepository_Update_AppliesCASArgsInSQLOrder(t *testing.T) {
+	repo, mock, closeDB := newMockReplayRepository(t)
+	defer closeDB()
+
+	expectedStartedAt := time.Date(2026, time.March, 20, 11, 0, 0, 0, time.UTC)
+	conversionStatus := "completed"
+	expectedStatus := "converting"
+	expectedGeneration := uint64(7)
+
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE replay_sessions SET conversion_status = ? WHERE id = ? AND conversion_status = 'converting' AND conversion_status = ? AND conversion_started_at = ? AND conversion_generation = ?")).
+		WithArgs(conversionStatus, uint64(24), expectedStatus, expectedStartedAt, expectedGeneration).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	updated, err := repo.Update(context.Background(), 24, portsmedia.ReplaySessionUpdatePatch{
+		ConversionStatus:             &conversionStatus,
+		ExpectedConversionStatus:     &expectedStatus,
+		ExpectedConversionStartedAt:  &expectedStartedAt,
+		ExpectedConversionGeneration: &expectedGeneration,
+	})
+	if err != nil {
+		t.Fatalf("Update() err=%v", err)
+	}
+	if !updated {
+		t.Fatal("updated=false want true")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sql expectations: %v", err)
+	}
+}
+
+func TestRepository_Update_LeavesTerminalCaptureUnchangedAfterStart(t *testing.T) {
+	repo, mock, closeDB := newMockReplayRepository(t)
+	defer closeDB()
+
+	status := "downloading"
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE replay_sessions SET status = ? WHERE id = ? AND (status IS NULL OR status IN ('pending', 'downloading'))")).
+		WithArgs(status, uint64(24)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM replay_sessions WHERE id = ?")).
+		WithArgs(uint64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(uint64(24)))
+
+	updated, err := repo.Update(context.Background(), 24, portsmedia.ReplaySessionUpdatePatch{Status: &status})
+	if err != nil || !updated {
+		t.Fatalf("Update() = %v, %v; want true, nil", updated, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sql expectations: %v", err)
+	}
+}
+
+func TestRepository_UpdateLateFailureKeepsCompletedCapture(t *testing.T) {
+	repo, mock, closeDB := newMockReplayRepository(t)
+	defer closeDB()
+
+	status := "failed"
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE replay_sessions SET status = ? WHERE id = ? AND (status IS NULL OR status IN ('pending', 'downloading', 'failed'))")).
+		WithArgs(status, uint64(24)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM replay_sessions WHERE id = ?")).
+		WithArgs(uint64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(uint64(24)))
+
+	if updated, err := repo.Update(context.Background(), 24, portsmedia.ReplaySessionUpdatePatch{Status: &status}); err != nil || !updated {
+		t.Fatalf("Update() = %v, %v; want idempotent success", updated, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepository_ListPendingConversion_RequiresCompletedCapture(t *testing.T) {
+	repo, mock, closeDB := newMockReplayRepository(t)
+	defer closeDB()
+
+	mock.ExpectQuery(regexp.QuoteMeta("WHERE status = 'completed' AND conversion_status IN (?, ?) ORDER BY id ASC LIMIT ?")).
+		WithArgs("pending", "queued", uint32(10)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+	items, err := repo.ListPendingConversion(context.Background(), nil, 10)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("ListPendingConversion() = %v, %v; want no items and no error", items, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sql expectations: %v", err)
+	}
+}
+
+func newMockReplayRepository(t *testing.T) (*Repository, sqlmock.Sqlmock, func()) {
+	t.Helper()
+
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New() err=%v", err)
+	}
+	repo := New((&mysqldb.DB{DB: sqlDB}).WithRepository("media_replay_session"))
+
+	return repo, mock, func() {
+		_ = sqlDB.Close()
+	}
+}

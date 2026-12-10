@@ -1,0 +1,10 @@
+ALTER TABLE system_webhook_deliveries
+  DROP KEY idx_system_webhook_deliveries_next_attempt_at,
+  DROP KEY idx_system_webhook_deliveries_retry_of_delivery_id,
+  DROP COLUMN payload_json,
+  DROP COLUMN retry_claimed_at,
+  DROP COLUMN next_attempt_at,
+  DROP COLUMN retry_backoff_seconds,
+  DROP COLUMN max_attempts,
+  DROP COLUMN attempt_number,
+  DROP COLUMN retry_of_delivery_id;
