@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,6 +48,40 @@ LIMIT 1
 	}
 	if item.CondominiumID != 0 {
 		t.Fatalf("condominium_id=%d want 0", item.CondominiumID)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sql expectations: %v", err)
+	}
+}
+
+func TestRepository_RotateRefreshTokenIfCurrent(t *testing.T) {
+	repo, mock, closeDB := newMockSessionRepository(t)
+	defer closeDB()
+
+	expiresAt := time.Date(2026, time.April, 25, 13, 40, 0, 0, time.UTC)
+	const sessionID = uint64(99)
+	query := "^" + regexp.QuoteMeta(strings.TrimSpace(`
+UPDATE user_sessions
+SET refresh_token_hash = ?,
+    expires_at = ?,
+    last_activity = CURRENT_TIMESTAMP,
+    updated_at = CURRENT_TIMESTAMP
+WHERE id = ? AND is_active = TRUE
+  AND refresh_token_hash = ?
+  AND expires_at > CURRENT_TIMESTAMP
+`)) + "$"
+	mock.ExpectExec(query).
+		WithArgs("winning-hash", expiresAt, sessionID, "presented-hash").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(query).
+		WithArgs("stale-hash", expiresAt, sessionID, "presented-hash").
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	if updated, err := repo.RotateRefreshTokenIfCurrent(context.Background(), sessionID, "presented-hash", "winning-hash", expiresAt); err != nil || !updated {
+		t.Fatalf("first rotation: updated=%v err=%v", updated, err)
+	}
+	if updated, err := repo.RotateRefreshTokenIfCurrent(context.Background(), sessionID, "presented-hash", "stale-hash", expiresAt); err != nil || updated {
+		t.Fatalf("second rotation: updated=%v err=%v", updated, err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("sql expectations: %v", err)

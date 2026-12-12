@@ -76,7 +76,7 @@ func TestRepository_Update_AppliesCASArgsInSQLOrder(t *testing.T) {
 	expectedStatus := "converting"
 	expectedGeneration := uint64(7)
 
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE recordings SET conversion_status = ? WHERE id = ? AND conversion_status = 'converting' AND conversion_status = ? AND conversion_started_at = ? AND conversion_generation = ?")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE recordings SET conversion_lease_expires_at = NULL, conversion_status = ? WHERE id = ? AND retention_attempt = 0 AND conversion_status = 'converting' AND COALESCE(conversion_lease_expires_at, TIMESTAMPADD(MINUTE, 15, COALESCE(updated_at, created_at))) > CURRENT_TIMESTAMP(6) AND conversion_status = ? AND conversion_started_at = ? AND conversion_generation = ?")).
 		WithArgs(conversionStatus, uint64(42), expectedStatus, expectedStartedAt, expectedGeneration).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
@@ -102,7 +102,7 @@ func TestRepository_Update_LeavesTerminalCaptureUnchangedAfterStart(t *testing.T
 	defer closeDB()
 
 	status, message := "processing", ""
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE recordings SET status = ?, status_message = NULL WHERE id = ? AND status IN ('pending', 'processing')")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE recordings SET status = ?, status_message = NULL WHERE id = ? AND retention_attempt = 0 AND status IN ('pending', 'processing')")).
 		WithArgs(status, uint64(42)).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM recordings WHERE id = ?")).
@@ -123,7 +123,7 @@ func TestRepository_UpdateLateFailureKeepsCompletedCapture(t *testing.T) {
 	defer closeDB()
 
 	status := "failed"
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE recordings SET status = ? WHERE id = ? AND status IN ('pending', 'processing', 'failed')")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE recordings SET status = ? WHERE id = ? AND retention_attempt = 0 AND status IN ('pending', 'processing', 'failed')")).
 		WithArgs(status, uint64(42)).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM recordings WHERE id = ?")).

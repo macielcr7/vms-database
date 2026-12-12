@@ -54,6 +54,10 @@ func (fakeSessionRepo) GetByRefreshTokenHash(ctx context.Context, refreshTokenHa
 func (fakeSessionRepo) RotateRefreshToken(ctx context.Context, sessionID uint64, refreshTokenHash string, expiresAt time.Time) (bool, error) {
 	return true, nil
 }
+
+func (fakeSessionRepo) RotateRefreshTokenIfCurrent(context.Context, uint64, string, string, time.Time) (bool, error) {
+	return true, nil
+}
 func (fakeSessionRepo) LogoutSession(ctx context.Context, sessionID uint64) (bool, error) {
 	return true, nil
 }

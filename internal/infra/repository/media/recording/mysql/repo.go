@@ -12,6 +12,7 @@ import (
 	portscommon "github.com/macielcr7/vms-database/internal/domain/repository/common"
 	portsmedia "github.com/macielcr7/vms-database/internal/domain/repository/media"
 	mysqldb "github.com/macielcr7/vms-database/internal/infra/database/mysql"
+	maintenancemysql "github.com/macielcr7/vms-database/internal/infra/repository/media/maintenance/mysql"
 )
 
 type Repository struct {
@@ -28,68 +29,13 @@ func New(db *mysqldb.DB) *Repository {
 func (r *Repository) Create(ctx context.Context, p portsmedia.RecordingCreateParams) (media.Recording, error) {
 	var recordingID uint64
 	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
-		res, err := tx.ExecContext(ctx, `
-INSERT INTO recordings (
-  dvr_id, camera_id, user_id, file_name, file_path, file_size, duration, start_time, end_time,
-  recording_type, status, schedule_id, retention_days, root_recording_id, conversion_status
-) VALUES (
-  ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'pending', ?, ?, 0, 'pending'
-)
-`,
-			p.DvrID,
-			p.CameraID,
-			sql.NullInt64{Int64: int64(p.UserID), Valid: p.UserID != 0},
-			p.FileName,
-			p.FilePath,
-			sql.NullInt32{Int32: int32(p.DurationSeconds), Valid: true},
-			p.StartTime,
-			p.EndTime,
-			p.RecordingType,
-			sql.NullInt64{Int64: int64(p.ScheduleID), Valid: p.ScheduleID != 0},
-			sql.NullInt64{Int64: int64(p.RetentionDays), Valid: p.RetentionDays != 0},
-		)
-		if err != nil {
-			return err
-		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			return err
-		}
-		recordingID = uint64(id)
-
-		if p.FileName == "" || p.FilePath == "" {
-			var createdAtDB time.Time
-			if err := tx.QueryRowContext(ctx, `SELECT created_at FROM recordings WHERE id = ?`, recordingID).Scan(&createdAtDB); err != nil {
-				return err
-			}
-			if createdAtDB.IsZero() {
-				return fmt.Errorf("recording created_at lookup returned zero value for id %d", recordingID)
-			}
-			createdAt := createdAtDB.UTC()
-
-			fileName := fmt.Sprintf("recording_%d.dav", recordingID)
-			filePath := fmt.Sprintf("recordings/%04d/%02d/%02d/%s", createdAt.Year(), createdAt.Month(), createdAt.Day(), fileName)
-			if _, err := tx.ExecContext(ctx, `
-UPDATE recordings
-SET file_name = ?, file_path = ?
-WHERE id = ?
-`, fileName, filePath, recordingID); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE recordings
-SET root_recording_id = ?
-WHERE id = ?
-`, recordingID, recordingID); err != nil {
-			return err
-		}
-		return nil
+		id, _, err := CreateInTx(ctx, tx, p)
+		recordingID = id
+		return err
 	})
 	if err != nil {
 		return media.Recording{}, err
 	}
-
 	return r.Get(ctx, recordingID)
 }
 
@@ -147,7 +93,7 @@ SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.file_name, r.file_path, r.file_size, r.duration, r.start_time, r.end_time,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.recording_type, r.status, r.status_message, r.retention_days, r.replacement_recording_id, r.root_recording_id, r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
 FROM recordings r
 JOIN dvrs d ON d.id = r.dvr_id
 WHERE (? = 0 OR r.dvr_id = ?)
@@ -180,7 +126,7 @@ SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.file_name, r.file_path, r.file_size, r.duration, r.start_time, r.end_time,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.recording_type, r.status, r.status_message, r.retention_days, r.replacement_recording_id, r.root_recording_id, r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
 FROM recordings r
 JOIN dvrs d ON d.id = r.dvr_id
 WHERE r.id = ?
@@ -199,13 +145,17 @@ WHERE r.id = ?
 func (r *Repository) Update(ctx context.Context, recordingID uint64, patch portsmedia.RecordingUpdatePatch) (bool, error) {
 	set := make([]string, 0, 12)
 	args := make([]any, 0, 16)
-	conditions := []string{"id = ?"}
+	conditions := []string{"id = ?", "retention_attempt = 0"}
 	conditionArgs := make([]any, 0, 3)
 	hasExpectation := false
 
 	if patch.FileSize != nil {
 		set = append(set, "file_size = ?")
 		args = append(args, int64(derefUint64(patch.FileSize)))
+	}
+	if patch.SourceFrameRate != nil {
+		set = append(set, "source_frame_rate = ?")
+		args = append(args, *patch.SourceFrameRate)
 	}
 	if patch.DurationSeconds != nil {
 		set = append(set, "duration = ?")
@@ -247,7 +197,7 @@ func (r *Repository) Update(ctx context.Context, recordingID uint64, patch ports
 		switch *patch.ConversionStatus {
 		case "queued":
 			// Requeueing a failed/skipped attempt is explicit and starts a new generation.
-			set = append(set, "conversion_generation = conversion_generation + CASE WHEN conversion_status IN ('failed', 'skipped') THEN 1 ELSE 0 END")
+			set = append(set, "conversion_generation = conversion_generation + CASE WHEN conversion_status IN ('failed', 'skipped') THEN 1 ELSE 0 END", "conversion_reconcile_at = NULL")
 			if patch.ExpectedConversionStatus == nil || patch.ExpectedConversionGeneration == nil {
 				conditions = append(conditions, "conversion_status IN ('pending', 'queued')")
 			} else {
@@ -255,11 +205,14 @@ func (r *Repository) Update(ctx context.Context, recordingID uint64, patch ports
 			}
 			hasExpectation = true
 		case "converting":
-			set = append(set, "conversion_generation = conversion_generation + 1")
-			conditions = append(conditions, "status = 'completed'", "conversion_status IN ('pending', 'queued', 'converting')")
+			set = append(set, "conversion_generation = conversion_generation + 1",
+				"conversion_lease_expires_at = "+maintenancemysql.ConversionLeaseExpiresAtSQL, "conversion_reconcile_at = NULL")
+			conditions = append(conditions, "status = 'completed'", "conversion_status IN ('pending', 'queued', 'converting')",
+				"(conversion_status <> 'converting' OR "+maintenancemysql.EffectiveConversionLeaseSQL+" <= CURRENT_TIMESTAMP(6))")
 			hasExpectation = true
 		case "completed", "failed":
-			conditions = append(conditions, "conversion_status = 'converting'")
+			set = append(set, "conversion_lease_expires_at = NULL")
+			conditions = append(conditions, "conversion_status = 'converting'", maintenancemysql.EffectiveConversionLeaseSQL+" > CURRENT_TIMESTAMP(6)")
 			hasExpectation = true
 		case "pending":
 			conditions = append(conditions, "conversion_status = 'pending'")
@@ -380,7 +333,7 @@ SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.file_name, r.file_path, r.file_size, r.duration, r.start_time, r.end_time,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.recording_type, r.status, r.status_message, r.retention_days, r.replacement_recording_id, r.root_recording_id, r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
 FROM recordings r
 JOIN dvrs d ON d.id = r.dvr_id
 WHERE r.status = 'completed'
@@ -412,7 +365,7 @@ SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.file_name, r.file_path, r.file_size, r.duration, r.start_time, r.end_time,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.recording_type, r.status, r.status_message, r.retention_days, r.replacement_recording_id, r.root_recording_id, r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
 FROM recordings r
 JOIN dvrs d ON d.id = r.dvr_id
 WHERE UNIX_TIMESTAMP(?) - UNIX_TIMESTAMP(r.created_at) >= (COALESCE(r.retention_days, ?) * 86400)
@@ -442,7 +395,7 @@ LIMIT ?
 }
 
 func (r *Repository) Delete(ctx context.Context, recordingID uint64) (bool, error) {
-	res, err := r.db.ExecContext(ctx, `DELETE FROM recordings WHERE id = ?`, recordingID)
+	res, err := r.db.ExecContext(ctx, `DELETE FROM recordings WHERE id = ? AND retention_attempt = 0`, recordingID)
 	if err != nil {
 		return false, err
 	}
@@ -495,6 +448,7 @@ func scanRecording(r rowScanner) (media.Recording, error) {
 		originalDeleted        sql.NullBool
 		createdAt              sql.NullTime
 		updatedAt              sql.NullTime
+		sourceFrameRate        string
 	)
 
 	err := r.Scan(
@@ -527,6 +481,7 @@ func scanRecording(r rowScanner) (media.Recording, error) {
 		&originalDeleted,
 		&createdAt,
 		&updatedAt,
+		&sourceFrameRate,
 	)
 	if err != nil {
 		return media.Recording{}, err
@@ -539,6 +494,7 @@ func scanRecording(r rowScanner) (media.Recording, error) {
 		CameraID:               cameraID,
 		FileName:               fileName,
 		FilePath:               filePath,
+		SourceFrameRate:        sourceFrameRate,
 		RecordingType:          recordingType,
 		Status:                 status,
 		StatusMessage:          scanNullString(statusMessage),

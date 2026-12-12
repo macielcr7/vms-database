@@ -11,7 +11,10 @@ import (
 	grpcidempotency "github.com/macielcr7/vms-database/internal/infra/api/grpc/idempotency"
 	grpclease "github.com/macielcr7/vms-database/internal/infra/api/grpc/lease"
 	grpcmedia "github.com/macielcr7/vms-database/internal/infra/api/grpc/media"
+	grpcperiodrun "github.com/macielcr7/vms-database/internal/infra/api/grpc/period_run"
+	grpcschedulerun "github.com/macielcr7/vms-database/internal/infra/api/grpc/schedule_run"
 	grpcsystem "github.com/macielcr7/vms-database/internal/infra/api/grpc/system"
+	periodrunpb "github.com/macielcr7/vms-proto-go/gen/database/period_run"
 	"google.golang.org/grpc"
 )
 
@@ -22,6 +25,8 @@ type Handlers struct {
 	idempotency *grpcidempotency.IdempotencyHandler
 	lease       *grpclease.LeaseHandler
 	media       *grpcmedia.MediaHandler
+	scheduleRun *grpcschedulerun.Handler
+	periodRun   *grpcperiodrun.Handler
 	auth        *grpcauth.AuthHandler
 	engine      *grpcengine.EngineHandler
 	system      *grpcsystem.SystemHandler
@@ -48,7 +53,7 @@ func NewHandlers(deps Deps, webhookTester usecasewebhook.EndpointTester, openedA
 		deps.BulkOperationJobs,
 		deps.EvidenceArtifacts,
 		deps.Clock,
-	)
+	).WithMediaMaintenance(deps.MediaMaintenance)
 	auth := grpcauth.NewAuthHandler(deps.Users, deps.ServiceAccounts, deps.Sessions, deps.LoginLockouts, deps.ActivityLogs, deps.Hasher, deps.Clock)
 	engine := grpcengine.NewEngineHandler(core)
 	system := grpcsystem.NewSystemHandler(deps.SystemConfig, deps.SystemAlerts, deps.SystemWebhooks, webhookTester, openedAlertNotifier, repeatAlertNotifier, acknowledgedAlertNotifier, resolvedAlertNotifier)
@@ -60,6 +65,8 @@ func NewHandlers(deps Deps, webhookTester usecasewebhook.EndpointTester, openedA
 		idempotency: idempotency,
 		lease:       lease,
 		media:       media,
+		scheduleRun: grpcschedulerun.NewHandler(deps.ScheduleRuns),
+		periodRun:   grpcperiodrun.NewHandler(deps.PeriodRuns),
 		auth:        auth,
 		engine:      engine,
 		system:      system,
@@ -73,6 +80,8 @@ func (h *Handlers) RegisterAll(s *grpc.Server) {
 	h.idempotency.Register(s)
 	h.lease.Register(s)
 	h.media.Register(s)
+	h.scheduleRun.Register(s)
+	periodrunpb.RegisterVmsDatabasePeriodRunServiceServer(s, h.periodRun)
 	h.auth.Register(s)
 	h.engine.Register(s)
 	h.system.Register(s)

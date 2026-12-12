@@ -62,7 +62,7 @@ func TestRepositoryListUsesCondominiumAndQueryArgsInSQLOrder(t *testing.T) {
 		WithArgs("active", "active", uint64(1), uint64(1), "san", "%san%", "%san%", domaincatalog.DvrManufacturerHikvision).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(1)))
 
-	mock.ExpectQuery(`(?s)SELECT id, name, description, ip_address, port, username, password, manufacturer,.*FROM dvrs`).
+	mock.ExpectQuery(`(?s)SELECT d.id, d.name, d.description, d.ip_address, d.port, d.username, d.password, d.manufacturer,.*FROM dvrs d.*LEFT JOIN condominiums`).
 		WithArgs("active", "active", uint64(1), uint64(1), "san", "%san%", "%san%", domaincatalog.DvrManufacturerHikvision, 20, 0).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id",
@@ -81,6 +81,7 @@ func TestRepositoryListUsesCondominiumAndQueryArgsInSQLOrder(t *testing.T) {
 			"created_at",
 			"updated_at",
 			"condominium_id",
+			"condominium_name",
 		}).AddRow(
 			uint64(1),
 			"SAN MATHEUS CENTRO",
@@ -98,6 +99,7 @@ func TestRepositoryListUsesCondominiumAndQueryArgsInSQLOrder(t *testing.T) {
 			now,
 			now,
 			uint64(1),
+			"Condomínio Centro",
 		))
 
 	items, total, err := repo.List(context.Background(), portscatalog.DvrListFilter{
@@ -119,6 +121,29 @@ func TestRepositoryListUsesCondominiumAndQueryArgsInSQLOrder(t *testing.T) {
 	}
 	if items[0].CondominiumID != 1 {
 		t.Fatalf("CondominiumID=%d, want 1", items[0].CondominiumID)
+	}
+	if items[0].CondominiumName != "Condomínio Centro" {
+		t.Fatalf("CondominiumName=%q", items[0].CondominiumName)
+	}
+}
+
+func TestListPreservesDvrsWithoutCondominiums(t *testing.T) {
+	repo, mock, cleanup := newMockDvrRepository(t)
+	defer cleanup()
+
+	mock.ExpectQuery(`(?s)SELECT COUNT\(\*\).*FROM dvrs`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+	rows := sqlmock.NewRows([]string{"id", "name", "description", "ip_address", "port", "username", "password", "manufacturer", "model", "firmware_version", "serial_number", "status", "max_channels", "created_at", "updated_at", "condominium_id", "condominium_name"})
+	rows.AddRow(1, "DVR 1", nil, "10.0.0.1", 37777, "admin", nil, "dahua", nil, nil, nil, "active", 32, nil, nil, 7, "Condomínio 7")
+	rows.AddRow(2, "DVR 2", nil, "10.0.0.2", 37777, "admin", nil, "dahua", nil, nil, nil, "active", 32, nil, nil, nil, nil)
+	mock.ExpectQuery(`(?s)SELECT d.id.*LEFT JOIN condominiums condo ON condo.id = d.condominium_id`).WillReturnRows(rows)
+
+	items, total, err := repo.List(context.Background(), portscatalog.DvrListFilter{}, portscommon.Pagination{Page: 1, PerPage: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(items) != 2 || items[0].CondominiumName != "Condomínio 7" || items[1].CondominiumID != 0 || items[1].CondominiumName != "" {
+		t.Fatalf("total=%d items=%+v", total, items)
 	}
 }
 

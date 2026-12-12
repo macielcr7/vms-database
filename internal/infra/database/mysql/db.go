@@ -1,10 +1,18 @@
 package mysql
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	mysqldriver "github.com/go-sql-driver/mysql"
+)
+
+const (
+	bootstrapTimeout    = 5 * time.Second
+	connectionCharset   = "utf8mb4"
+	connectionCollation = "utf8mb4_unicode_ci"
 )
 
 type DB struct {
@@ -14,25 +22,45 @@ type DB struct {
 }
 
 func Open(dsn string) (*DB, error) {
-	db, err := sql.Open("mysql", dsn)
+	return OpenContext(context.Background(), dsn)
+}
+
+// OpenContext configures the pool and verifies the initial connection within the startup budget.
+func OpenContext(ctx context.Context, dsn string) (*DB, error) {
+	cfg, err := mysqldriver.ParseDSN(dsn)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse MySQL DSN: %w", err)
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = bootstrapTimeout
+	}
+	if err := cfg.Apply(mysqldriver.Charset(connectionCharset, connectionCollation)); err != nil {
+		return nil, fmt.Errorf("configure MySQL connection charset: %w", err)
+	}
+	// These session variables would override SET NAMES after each handshake.
+	delete(cfg.Params, "character_set_client")
+	delete(cfg.Params, "character_set_connection")
+	delete(cfg.Params, "character_set_results")
+	delete(cfg.Params, "collation_connection")
+
+	connector, err := mysqldriver.NewConnector(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("create MySQL connector: %w", err)
 	}
 
+	db := sql.OpenDB(connector)
 	db.SetConnMaxLifetime(5 * time.Minute)
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(5)
 
-	if err := db.Ping(); err != nil {
+	startupCtx, cancel := context.WithTimeout(ctx, bootstrapTimeout)
+	defer cancel()
+	if err := db.PingContext(startupCtx); err != nil {
 		_ = db.Close()
-		return nil, err
-	}
-
-	// Ensure connection collation matches schema/server defaults to avoid
-	// "Illegal mix of collations" errors on comparisons using prepared params.
-	if _, err := db.Exec("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"); err != nil {
-		_ = db.Close()
-		return nil, err
+		if ctxErr := startupCtx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+		return nil, fmt.Errorf("ping MySQL: %w", err)
 	}
 
 	return &DB{DB: db}, nil

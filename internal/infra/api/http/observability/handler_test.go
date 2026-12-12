@@ -6,18 +6,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
-type fakeDatabasePinger struct {
-	err error
-}
+type fakeDatabasePinger func(context.Context) error
 
-func (f fakeDatabasePinger) PingContext(context.Context) error {
-	return f.err
+func (f fakeDatabasePinger) PingContext(ctx context.Context) error {
+	return f(ctx)
 }
 
 func TestNewHandler_RequiresMetricsHandler(t *testing.T) {
-	_, err := NewHandler(nil, fakeDatabasePinger{})
+	_, err := NewHandler(nil, fakeDatabasePinger(func(context.Context) error { return nil }))
 	if err == nil {
 		t.Fatalf("expected error, got nil")
 	}
@@ -31,7 +30,10 @@ func TestNewHandler_RequiresDatabase(t *testing.T) {
 }
 
 func TestHandlerHealthz(t *testing.T) {
-	handler, err := NewHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), fakeDatabasePinger{})
+	handler, err := NewHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), fakeDatabasePinger(func(context.Context) error {
+		t.Fatal("/healthz queried the database")
+		return nil
+	}))
 	if err != nil {
 		t.Fatalf("NewHandler() err=%v", err)
 	}
@@ -47,7 +49,9 @@ func TestHandlerHealthz(t *testing.T) {
 }
 
 func TestHandlerReadyzUnavailable(t *testing.T) {
-	handler, err := NewHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), fakeDatabasePinger{err: errors.New("down")})
+	handler, err := NewHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), fakeDatabasePinger(func(context.Context) error {
+		return errors.New("down")
+	}))
 	if err != nil {
 		t.Fatalf("NewHandler() err=%v", err)
 	}
@@ -62,10 +66,31 @@ func TestHandlerReadyzUnavailable(t *testing.T) {
 	}
 }
 
+func TestHandlerReadyzTimeout(t *testing.T) {
+	handler, err := NewHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), fakeDatabasePinger(func(ctx context.Context) error {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) >= time.Second {
+			t.Fatalf("database ping deadline = %v, want a deadline sooner than the probe", deadline)
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}))
+	if err != nil {
+		t.Fatalf("NewHandler() err=%v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+}
+
 func TestHandlerMetrics(t *testing.T) {
 	handler, err := NewHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
-	}), fakeDatabasePinger{})
+	}), fakeDatabasePinger(func(context.Context) error { return nil }))
 	if err != nil {
 		t.Fatalf("NewHandler() err=%v", err)
 	}
@@ -83,7 +108,7 @@ func TestHandlerMetrics(t *testing.T) {
 func TestHandlerExtraRoutes(t *testing.T) {
 	handler, err := NewHandler(
 		http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
-		fakeDatabasePinger{},
+		fakeDatabasePinger(func(context.Context) error { return nil }),
 		func(mux *http.ServeMux) {
 			mux.HandleFunc("/internal/test", func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusAccepted)

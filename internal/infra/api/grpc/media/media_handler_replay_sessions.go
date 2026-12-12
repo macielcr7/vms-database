@@ -147,6 +147,7 @@ func (h *MediaHandler) UpdateReplaySession(ctx context.Context, req *mediapb.Upd
 	}
 
 	var patch portsmedia.ReplaySessionUpdatePatch
+	patch.SourceFrameRate = req.SourceFrameRate
 	if req.FileSize != nil {
 		v := req.GetFileSize()
 		patch.FileSize = &v

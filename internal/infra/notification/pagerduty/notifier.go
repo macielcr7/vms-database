@@ -11,13 +11,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	domainsystem "github.com/macielcr7/vms-database/internal/domain/entity/system"
 	portssystem "github.com/macielcr7/vms-database/internal/domain/repository/system"
 	alertsuppression "github.com/macielcr7/vms-database/internal/infra/notification/suppression"
 	alerttemplate "github.com/macielcr7/vms-database/internal/infra/notification/template"
+	"github.com/macielcr7/vms-database/internal/infra/notification/workqueue"
 )
 
 const (
@@ -56,15 +56,11 @@ type Notifier struct {
 	fromEmail    string
 	client       *http.Client
 	apiClient    *apiClient
-	queue        chan deliveryEvent
+	queue        *workqueue.Worker[deliveryEvent]
 	controller   *alertsuppression.Controller
 	stateStore   portssystem.AlertNotificationStateRepository
 	metrics      metricsObserver
 	webhook      *webhookHandler
-
-	mu     sync.RWMutex
-	closed bool
-	wg     sync.WaitGroup
 }
 
 type apiClient struct {
@@ -177,7 +173,6 @@ func New(cfg Config, observer metricsObserver) (*Notifier, error) {
 		fromEmail:    strings.TrimSpace(cfg.FromEmail),
 		client:       httpClient,
 		apiClient:    api,
-		queue:        make(chan deliveryEvent, queueSize),
 		controller: alertsuppression.New(cfg.StateStore, alertsuppression.Config{
 			Channel:        "pagerduty",
 			ReNotifyWindow: cfg.ReNotifyWindow,
@@ -195,8 +190,7 @@ func New(cfg Config, observer metricsObserver) (*Notifier, error) {
 		}
 	}
 
-	notifier.wg.Add(1)
-	go notifier.worker()
+	notifier.queue = workqueue.Start(queueSize, notifier.worker)
 	return notifier, nil
 }
 
@@ -204,7 +198,7 @@ func (n *Notifier) NotifyAlertOpened(_ context.Context, alert domainsystem.Alert
 	if n == nil {
 		return
 	}
-	if n.controller != nil && !n.controller.ShouldNotify(context.Background(), alert) {
+	if n.controller != nil && !n.controller.ShouldNotify(n.queue.Context(), alert) {
 		n.observe("trigger", "suppressed", 0)
 		return
 	}
@@ -225,7 +219,7 @@ func (n *Notifier) NotifyAlertResolved(_ context.Context, alert domainsystem.Ale
 	if n == nil {
 		return
 	}
-	shouldSend, err := n.shouldSendLifecycle(context.Background(), alert)
+	shouldSend, err := n.shouldSendLifecycle(n.queue.Context(), alert)
 	if err != nil {
 		slog.Warn(
 			"pagerduty resolve state lookup failed; failing open",
@@ -256,7 +250,7 @@ func (n *Notifier) NotifyAlertAcknowledged(_ context.Context, alert domainsystem
 	if n == nil {
 		return
 	}
-	shouldSend, err := n.shouldSendLifecycle(context.Background(), alert)
+	shouldSend, err := n.shouldSendLifecycle(n.queue.Context(), alert)
 	if err != nil {
 		slog.Warn(
 			"pagerduty acknowledge state lookup failed; failing open",
@@ -295,48 +289,21 @@ func (n *Notifier) Shutdown(ctx context.Context) error {
 		return nil
 	}
 
-	n.mu.Lock()
-	if !n.closed {
-		n.closed = true
-		close(n.queue)
-	}
-	n.mu.Unlock()
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		n.wg.Wait()
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	n.queue.Stop()
+	return n.queue.Wait(ctx)
 }
 
 func (n *Notifier) enqueue(item deliveryEvent) bool {
-	n.mu.RLock()
-	if n.closed {
-		n.mu.RUnlock()
-		return false
-	}
-	ch := n.queue
-	n.mu.RUnlock()
-
-	select {
-	case ch <- item:
-		return true
-	default:
-		return false
-	}
+	return n.queue.Enqueue(item) == workqueue.Accepted
 }
 
-func (n *Notifier) worker() {
-	defer n.wg.Done()
-	for item := range n.queue {
-		n.deliver(item)
+func (n *Notifier) worker(ctx context.Context, events <-chan deliveryEvent, _ <-chan struct{}) {
+	for item := range events {
+		if ctx.Err() != nil {
+			n.observe(item.action, "dropped", 0)
+			continue
+		}
+		n.deliver(ctx, item)
 	}
 }
 
@@ -351,9 +318,9 @@ func (n *Notifier) shouldSendLifecycle(ctx context.Context, alert domainsystem.A
 	return found, nil
 }
 
-func (n *Notifier) deliver(item deliveryEvent) {
+func (n *Notifier) deliver(ctx context.Context, item deliveryEvent) {
 	if item.action == "acknowledge" || item.action == "resolve" {
-		n.maybeCreateLifecycleNote(item)
+		n.maybeCreateLifecycleNote(ctx, item)
 	}
 
 	body, err := json.Marshal(buildPayload(item.action, n.routingKey, n.alertURLBase, n.runbookURL, item.alert))
@@ -370,7 +337,7 @@ func (n *Notifier) deliver(item deliveryEvent) {
 	}
 
 	start := time.Now()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, n.eventsAPIURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.eventsAPIURL, bytes.NewReader(body))
 	if err != nil {
 		n.observe(item.action, "failed", time.Since(start))
 		slog.Warn(
@@ -414,20 +381,20 @@ func (n *Notifier) deliver(item deliveryEvent) {
 
 	n.observe(item.action, "sent", time.Since(start))
 	if item.action == "trigger" && n.controller != nil {
-		n.controller.MarkDelivered(context.Background(), []domainsystem.Alert{item.alert})
+		n.controller.MarkDelivered(ctx, []domainsystem.Alert{item.alert})
 	}
 	if item.action == "trigger" {
-		n.maybeCreateRepeatTriggerNote(item)
+		n.maybeCreateRepeatTriggerNote(ctx, item)
 	}
 }
 
-func (n *Notifier) maybeCreateLifecycleNote(item deliveryEvent) {
+func (n *Notifier) maybeCreateLifecycleNote(ctx context.Context, item deliveryEvent) {
 	if n.apiClient == nil || n.fromEmail == "" || n.stateStore == nil {
 		n.observe(item.action+"_note", "skipped", 0)
 		return
 	}
 
-	state, found, err := n.stateStore.FindNotificationState(context.Background(), item.alert.ID, "pagerduty")
+	state, found, err := n.stateStore.FindNotificationState(ctx, item.alert.ID, "pagerduty")
 	if err != nil {
 		n.observe(item.action+"_note", "failed", 0)
 		slog.Warn(
@@ -447,7 +414,7 @@ func (n *Notifier) maybeCreateLifecycleNote(item deliveryEvent) {
 
 	content := buildLifecycleNote(item.action, item.alert, n.alertURLBase)
 	start := time.Now()
-	if err := n.apiClient.CreateIncidentNote(context.Background(), strings.TrimSpace(*state.RemoteResourceID), n.fromEmail, content); err != nil {
+	if err := n.apiClient.CreateIncidentNote(ctx, strings.TrimSpace(*state.RemoteResourceID), n.fromEmail, content); err != nil {
 		n.observe(item.action+"_note", "failed", time.Since(start))
 		slog.Warn(
 			"pagerduty incident note failed",
@@ -463,13 +430,13 @@ func (n *Notifier) maybeCreateLifecycleNote(item deliveryEvent) {
 	n.observe(item.action+"_note", "sent", time.Since(start))
 }
 
-func (n *Notifier) maybeCreateRepeatTriggerNote(item deliveryEvent) {
+func (n *Notifier) maybeCreateRepeatTriggerNote(ctx context.Context, item deliveryEvent) {
 	if n.apiClient == nil || n.fromEmail == "" || n.stateStore == nil {
 		n.observe("trigger_note", "skipped", 0)
 		return
 	}
 
-	state, found, err := n.stateStore.FindNotificationState(context.Background(), item.alert.ID, "pagerduty")
+	state, found, err := n.stateStore.FindNotificationState(ctx, item.alert.ID, "pagerduty")
 	if err != nil {
 		n.observe("trigger_note", "failed", 0)
 		slog.Warn(
@@ -488,7 +455,7 @@ func (n *Notifier) maybeCreateRepeatTriggerNote(item deliveryEvent) {
 
 	content := buildRepeatTriggerNote(item.alert, state, n.alertURLBase)
 	start := time.Now()
-	if err := n.apiClient.CreateIncidentNote(context.Background(), strings.TrimSpace(*state.RemoteResourceID), n.fromEmail, content); err != nil {
+	if err := n.apiClient.CreateIncidentNote(ctx, strings.TrimSpace(*state.RemoteResourceID), n.fromEmail, content); err != nil {
 		n.observe("trigger_note", "failed", time.Since(start))
 		slog.Warn(
 			"pagerduty repeat incident note failed",

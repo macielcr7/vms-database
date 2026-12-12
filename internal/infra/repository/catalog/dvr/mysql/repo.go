@@ -45,7 +45,7 @@ ORDER BY id ASC
 
 	out := make([]catalog.Dvr, 0)
 	for rows.Next() {
-		item, err := scanDvr(rows)
+		item, err := scanDvr(rows, false)
 		if err != nil {
 			return nil, err
 		}
@@ -65,7 +65,7 @@ FROM dvrs
 WHERE id = ?
 `, dvrID)
 
-	item, err := scanDvr(row)
+	item, err := scanDvr(row, false)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return catalog.Dvr{}, portscommon.ErrNotFound
@@ -105,9 +105,9 @@ func (r *Repository) List(ctx context.Context, filter portscatalog.DvrListFilter
 	}
 
 	orderDir := strings.ToUpper(p.Order)
-	orderBy := fmt.Sprintf("%s %s", sortCol, orderDir)
+	orderBy := fmt.Sprintf("d.%s %s", sortCol, orderDir)
 	if sortCol != "id" {
-		orderBy += ", id ASC"
+		orderBy += ", d.id ASC"
 	}
 
 	args := []any{status, status, filter.CondominiumID, filter.CondominiumID, query, queryLike, queryLike}
@@ -115,12 +115,14 @@ func (r *Repository) List(ctx context.Context, filter portscatalog.DvrListFilter
 	args = append(args, limit, offset)
 
 	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
-SELECT id, name, description, ip_address, port, username, password, manufacturer,
-       model, firmware_version, serial_number, status, max_channels, created_at, updated_at, condominium_id
-FROM dvrs
-WHERE (? = '' OR status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
-  AND (? = 0 OR condominium_id = ?)
-  AND (? = '' OR (name COLLATE utf8mb4_unicode_ci LIKE ? OR ip_address COLLATE utf8mb4_unicode_ci LIKE ?))
+SELECT d.id, d.name, d.description, d.ip_address, d.port, d.username, d.password, d.manufacturer,
+       d.model, d.firmware_version, d.serial_number, d.status, d.max_channels, d.created_at, d.updated_at, d.condominium_id,
+       condo.name
+FROM dvrs d
+LEFT JOIN condominiums condo ON condo.id = d.condominium_id
+WHERE (? = '' OR d.status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
+  AND (? = 0 OR d.condominium_id = ?)
+  AND (? = '' OR (d.name COLLATE utf8mb4_unicode_ci LIKE ? OR d.ip_address COLLATE utf8mb4_unicode_ci LIKE ?))
 %s
 ORDER BY %s
 LIMIT ? OFFSET ?
@@ -132,7 +134,7 @@ LIMIT ? OFFSET ?
 
 	out := make([]catalog.Dvr, 0)
 	for rows.Next() {
-		item, err := scanDvr(rows)
+		item, err := scanDvr(rows, true)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -379,18 +381,19 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanDvr(r rowScanner) (catalog.Dvr, error) {
+func scanDvr(r rowScanner, withCondominiumName bool) (catalog.Dvr, error) {
 	var (
 		id                                             uint64
 		name, ipAddress, username, manufacturer        string
 		description, password, model, firmware, serial sql.NullString
 		port, maxChannels                              sql.NullInt32
 		condominiumID                                  sql.NullInt64
+		condominiumName                                sql.NullString
 		status                                         sql.NullString
 		createdAt, updatedAt                           sql.NullTime
 	)
 
-	err := r.Scan(
+	dest := []any{
 		&id,
 		&name,
 		&description,
@@ -407,7 +410,11 @@ func scanDvr(r rowScanner) (catalog.Dvr, error) {
 		&createdAt,
 		&updatedAt,
 		&condominiumID,
-	)
+	}
+	if withCondominiumName {
+		dest = append(dest, &condominiumName)
+	}
+	err := r.Scan(dest...)
 	if err != nil {
 		return catalog.Dvr{}, err
 	}
@@ -416,6 +423,7 @@ func scanDvr(r rowScanner) (catalog.Dvr, error) {
 		ID:              id,
 		Name:            name,
 		Description:     scanNullString(description),
+		CondominiumName: scanNullString(condominiumName),
 		IPAddress:       ipAddress,
 		Username:        username,
 		Manufacturer:    manufacturer,

@@ -31,14 +31,17 @@ type Deps struct {
 
 	// Media
 	Recordings              portsmedia.RecordingRepository
+	MediaMaintenance        portsmedia.MediaMaintenanceRepository
 	ReplaySessions          portsmedia.ReplaySessionRepository
 	PeriodRecordings        portsmedia.PeriodRecordingRepository
+	PeriodRuns              portsmedia.PeriodRunRepository
 	LiveStreamSessions      portsmedia.LiveStreamSessionRepository
 	LiveWallLayouts         portsmedia.LiveWallLayoutRepository
 	CameraGroups            portsmedia.CameraGroupRepository
 	RecordingPolicies       portsmedia.RecordingPolicyRepository
 	RecordingPolicyBindings portsmedia.RecordingPolicyBindingRepository
 	RecordingSchedules      portsmedia.RecordingScheduleRepository
+	ScheduleRuns            portsmedia.ScheduleRunRepository
 	BulkOperationJobs       portsmedia.BulkOperationJobRepository
 	EvidenceArtifacts       portsmedia.EvidenceArtifactRepository
 

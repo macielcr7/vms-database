@@ -20,6 +20,7 @@ type ReplaySessionCreateParams struct {
 
 type ReplaySessionUpdatePatch struct {
 	FileSize                     *uint64
+	SourceFrameRate              *string
 	Status                       *string
 	ConversionStatus             *string
 	ExpectedConversionStatus     *string

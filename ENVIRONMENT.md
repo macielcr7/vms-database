@@ -21,7 +21,7 @@ O arquivo `.env` fornece as credenciais do MySQL e as duas strings de conexão e
 | `METRICS_PORT` | Opcional | `9101` | Porta HTTP de `healthz`, `readyz` e `metrics`. |
 | `LOG_LEVEL` | Opcional | `info` | Nível de log do processo. |
 | `OTEL_ENABLED` | Opcional | `false` | Liga tracing via OpenTelemetry. |
-| `MYSQL_DSN` | Obrigatória | sem default válido | DSN do MySQL usado por todo o serviço. |
+| `MYSQL_DSN` | Obrigatória | sem default válido | DSN do MySQL usado pelo serviço. Cada conexão física usa `utf8mb4` e `utf8mb4_unicode_ci`. A checagem inicial tem orçamento de 5 s. O prazo padrão de abertura das conexões é 5 s, ajustável com `timeout` no DSN. |
 
 ## Generic Webhook
 
@@ -115,4 +115,6 @@ O arquivo `.env` fornece as credenciais do MySQL e as duas strings de conexão e
 
 - Use `services/vms-database/.env` apenas para overrides locais; o arquivo versionado deve continuar sendo `services/vms-database/.env.example`.
 - Se você alterar `MYSQL_USER`, `MYSQL_PASSWORD` ou `MYSQL_DATABASE` no `.env` raiz do compose, o `MYSQL_DSN` efetivo do `vms-database` também precisa acompanhar.
+- `/readyz` consulta o MySQL com prazo de 750 ms. O health gRPC acompanha a dependência a cada segundo. A instância retira a prontidão antes de drenar o gRPC e compartilha uma janela total de 10 s com os notificadores.
+- O retry durável de webhook reserva cada entrega durante 60 s com orçamento de 45 s para a tentativa. Drene os dispatchers antigos antes de iniciar as réplicas da versão nova para preservar a posse durante a troca.
 - Produção deve sempre definir explicitamente os endpoints/secrets dos canais realmente habilitados; não dependa de defaults vazios.

@@ -3,11 +3,14 @@ package pagerduty
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -512,4 +515,83 @@ func ptrString(value string) *string {
 
 func ptrUint64(value uint64) *uint64 {
 	return &value
+}
+
+func TestNotifier_ShutdownCancelsIncidentNoteAndDiscardsQueuedEvents(t *testing.T) {
+	noteStarted := make(chan struct{})
+	noteCanceled := make(chan struct{})
+	release := make(chan struct{})
+	var eventRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path != "/incidents/P123/notes" {
+			eventRequests.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		close(noteStarted)
+		select {
+		case <-r.Context().Done():
+			close(noteCanceled)
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	observer := &observerSpy{}
+	notifier, err := New(Config{
+		Enabled: true, RoutingKey: "test-key", EventsAPIURL: server.URL + "/events",
+		APIURL: server.URL, APIToken: "test-token", FromEmail: "ops@example.test",
+		StateStore: &stateRepoSpy{
+			found: true,
+			state: domainsystem.AlertNotificationState{RemoteResourceID: ptrString("P123")},
+		},
+		Timeout: time.Minute, QueueSize: 1,
+	}, observer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifier.NotifyAlertResolved(context.Background(), domainsystem.Alert{ID: 1})
+	select {
+	case <-noteStarted:
+	case <-time.After(time.Second):
+		t.Fatal("incident note did not start")
+	}
+	notifier.NotifyAlertOpened(context.Background(), domainsystem.Alert{ID: 2})
+	notifier.NotifyAlertAcknowledged(context.Background(), domainsystem.Alert{ID: 3})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := notifier.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown() error = %v, want deadline exceeded", err)
+	}
+	select {
+	case <-noteCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("incident note request was not canceled")
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := notifier.Shutdown(waitCtx); err != nil {
+		t.Fatalf("waiting for shutdown: %v", err)
+	}
+	if got := eventRequests.Load(); got != 0 {
+		t.Fatalf("events API requests = %d, want 0", got)
+	}
+
+	observer.mu.Lock()
+	defer observer.mu.Unlock()
+	if got := slices.Index(observer.actions, "resolve_note"); got < 0 || observer.status[got] != "failed" {
+		t.Errorf("missing failed resolve note, got %v / %v", observer.actions, observer.status)
+	}
+	var dropped int
+	for _, status := range observer.status {
+		if status == "dropped" {
+			dropped++
+		}
+	}
+	if dropped != 2 {
+		t.Errorf("dropped = %d, want 2", dropped)
+	}
 }

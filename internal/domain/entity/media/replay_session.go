@@ -19,6 +19,7 @@ type ReplaySession struct {
 	Status               string
 	FileName             string
 	FilePath             string
+	SourceFrameRate      string
 	FileSize             uint64
 	ConversionStatus     string
 	ConversionGeneration uint64
@@ -65,6 +66,7 @@ func (p ReplaySessionCreateParams) Validate() error {
 
 type ReplaySessionUpdatePatch struct {
 	FileSize                     *uint64
+	SourceFrameRate              *string
 	Status                       *string
 	ConversionStatus             *string
 	ExpectedConversionStatus     *string
@@ -81,6 +83,10 @@ type ReplaySessionUpdatePatch struct {
 }
 
 func (p *ReplaySessionUpdatePatch) Normalize() {
+	if p.SourceFrameRate != nil {
+		v := strings.TrimSpace(*p.SourceFrameRate)
+		p.SourceFrameRate = &v
+	}
 	if p.Status != nil {
 		v := strings.ToLower(strings.TrimSpace(*p.Status))
 		p.Status = &v
@@ -122,6 +128,9 @@ func (p *ReplaySessionUpdatePatch) Normalize() {
 func (p ReplaySessionUpdatePatch) Validate() error {
 	fe := validation.FieldErrors{}
 
+	if p.SourceFrameRate != nil && len(*p.SourceFrameRate) > 64 {
+		fe["source_frame_rate"] = "invalid"
+	}
 	if p.Status != nil {
 		type v struct {
 			Status string `valid:"required,in(pending|downloading|completed|failed)"`

@@ -386,6 +386,29 @@ func (h *AuthHandler) RotateSessionRefreshToken(ctx context.Context, req *authpb
 	return &authpb.RotateSessionRefreshTokenResponse{Updated: true}, nil
 }
 
+func (h *AuthHandler) RotateSessionRefreshTokenIfCurrent(ctx context.Context, req *authpb.RotateSessionRefreshTokenIfCurrentRequest) (*authpb.RotateSessionRefreshTokenIfCurrentResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	updated, err := h.ucRotateSess.ExecuteIfCurrent(ctx, usecaseauth.RotateSessionRefreshTokenInput{
+		SessionID:        req.GetSessionId(),
+		RefreshTokenHash: req.GetRefreshTokenHash(),
+		ExpiresAt:        grpcshared.FromTimestamp(req.GetExpiresAt()),
+	}, req.GetExpectedRefreshTokenHash())
+	switch {
+	case err == nil:
+		return &authpb.RotateSessionRefreshTokenIfCurrentResponse{Updated: updated}, nil
+	case errors.Is(err, portscommon.ErrConflict):
+		return nil, status.Error(codes.AlreadyExists, "refresh token already exists")
+	case errors.Is(err, usecaseauth.ErrInvalidInput):
+		return nil, grpcshared.InvalidArgument(err)
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return nil, status.FromContextError(err).Err()
+	default:
+		return nil, status.Error(codes.Internal, "could not rotate the refresh token")
+	}
+}
+
 func (h *AuthHandler) LogoutUserSessions(ctx context.Context, req *authpb.LogoutUserSessionsRequest) (*authpb.LogoutUserSessionsResponse, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
