@@ -9,6 +9,7 @@ import (
 	systempb "github.com/macielcr7/vms-proto-go/gen/database/system"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -17,6 +18,9 @@ func (h *SystemHandler) UpsertSystemDeviceHealthSnapshots(ctx context.Context, r
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
 
+	if req.GetCompact() && (len(req.GetItems()) > 500 || proto.Size(req) > 128*1024) {
+		return nil, status.Error(codes.InvalidArgument, "compact snapshot batch exceeds item or byte limit")
+	}
 	items := make([]domainsystem.DeviceHealthSnapshot, 0, len(req.GetItems()))
 	for _, item := range req.GetItems() {
 		if item == nil {
@@ -40,7 +44,7 @@ func (h *SystemHandler) UpsertSystemDeviceHealthSnapshots(ctx context.Context, r
 		})
 	}
 
-	out, err := h.ucUpsertDeviceHealthSnapshots.Execute(ctx, usecasedevicehealth.UpsertSnapshotsInput{Items: items})
+	out, err := h.ucUpsertDeviceHealthSnapshots.Execute(ctx, usecasedevicehealth.UpsertSnapshotsInput{Items: items, Compact: req.GetCompact()})
 	if err != nil {
 		if errors.Is(err, usecasedevicehealth.ErrInvalidInput) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -48,6 +52,9 @@ func (h *SystemHandler) UpsertSystemDeviceHealthSnapshots(ctx context.Context, r
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
+	if req.GetCompact() {
+		return &systempb.UpsertSystemDeviceHealthSnapshotsResponse{Compact: true}, nil
+	}
 	payload := make([]*systempb.SystemDeviceHealthSnapshot, 0, len(out))
 	for _, item := range out {
 		payload = append(payload, deviceHealthSnapshotToProto(item))

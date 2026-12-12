@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	domainsystem "github.com/macielcr7/vms-database/internal/domain/entity/system"
@@ -16,6 +15,7 @@ import (
 	alertdigest "github.com/macielcr7/vms-database/internal/infra/notification/digest"
 	alertsuppression "github.com/macielcr7/vms-database/internal/infra/notification/suppression"
 	alerttemplate "github.com/macielcr7/vms-database/internal/infra/notification/template"
+	"github.com/macielcr7/vms-database/internal/infra/notification/workqueue"
 )
 
 type Config struct {
@@ -43,10 +43,7 @@ type Notifier struct {
 	dispatcher         *alertdigest.Dispatcher
 	controller         *alertsuppression.Controller
 	metrics            metricsObserver
-	lifecycleQueue     chan lifecycleEvent
-	lifecycleWG        sync.WaitGroup
-	lifecycleMu        sync.RWMutex
-	lifecycleClosed    bool
+	lifecycleQueue     *workqueue.Worker[lifecycleEvent]
 	notifyAcknowledged bool
 	notifyResolved     bool
 }
@@ -104,7 +101,6 @@ func New(cfg Config, observer metricsObserver) (*Notifier, error) {
 		channel:            strings.TrimSpace(cfg.Channel),
 		client:             &http.Client{Timeout: timeout},
 		metrics:            observer,
-		lifecycleQueue:     make(chan lifecycleEvent, queueSize),
 		notifyAcknowledged: cfg.NotifyAcknowledged,
 		notifyResolved:     cfg.NotifyResolved,
 		controller: alertsuppression.New(cfg.StateStore, alertsuppression.Config{
@@ -113,8 +109,7 @@ func New(cfg Config, observer metricsObserver) (*Notifier, error) {
 		}),
 	}
 	notifier.dispatcher = alertdigest.New(queueSize, digestWindow, digestMaxItems, notifier.deliverBatch)
-	notifier.lifecycleWG.Add(1)
-	go notifier.lifecycleWorker()
+	notifier.lifecycleQueue = workqueue.Start(queueSize, notifier.lifecycleWorker)
 	return notifier, nil
 }
 
@@ -122,7 +117,7 @@ func (n *Notifier) NotifyAlertOpened(_ context.Context, alert domainsystem.Alert
 	if n == nil {
 		return
 	}
-	if n.controller != nil && !n.controller.ShouldNotify(context.Background(), alert) {
+	if n.controller != nil && !n.controller.ShouldNotify(n.dispatcher.Context(), alert) {
 		n.observe("suppressed", 0)
 		return
 	}
@@ -157,29 +152,22 @@ func (n *Notifier) Shutdown(ctx context.Context) error {
 	if n == nil {
 		return nil
 	}
-	if err := n.dispatcher.Shutdown(ctx); err != nil {
-		return err
+	n.lifecycleQueue.Stop()
+	digestErr := n.dispatcher.Shutdown(ctx)
+	lifecycleErr := n.lifecycleQueue.Wait(ctx)
+	if digestErr != nil {
+		return digestErr
 	}
-	n.lifecycleMu.Lock()
-	if !n.lifecycleClosed {
-		n.lifecycleClosed = true
-		close(n.lifecycleQueue)
-	}
-	n.lifecycleMu.Unlock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		n.lifecycleWG.Wait()
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return lifecycleErr
 }
 
-func (n *Notifier) deliverBatch(alerts []domainsystem.Alert) {
+func (n *Notifier) deliverBatch(ctx context.Context, alerts []domainsystem.Alert) {
+	if ctx.Err() != nil {
+		for range alerts {
+			n.observe("dropped", 0)
+		}
+		return
+	}
 	if n.controller != nil {
 		alerts = n.controller.Collapse(alerts)
 	}
@@ -200,7 +188,7 @@ func (n *Notifier) deliverBatch(alerts []domainsystem.Alert) {
 	}
 
 	start := time.Now()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, n.webhookURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.webhookURL, bytes.NewReader(body))
 	if err != nil {
 		n.observe("failed", time.Since(start))
 		slog.Warn(
@@ -239,7 +227,7 @@ func (n *Notifier) deliverBatch(alerts []domainsystem.Alert) {
 
 	n.observe("sent", time.Since(start))
 	if n.controller != nil {
-		n.controller.MarkDelivered(context.Background(), alerts)
+		n.controller.MarkDelivered(ctx, alerts)
 	}
 }
 
@@ -250,19 +238,12 @@ func (n *Notifier) observe(status string, dur time.Duration) {
 }
 
 func (n *Notifier) enqueueLifecycle(action string, alert domainsystem.Alert) {
-	n.lifecycleMu.RLock()
-	if n.lifecycleClosed {
-		n.lifecycleMu.RUnlock()
-		n.observe("dropped", 0)
-		return
-	}
-	ch := n.lifecycleQueue
-	n.lifecycleMu.RUnlock()
-
-	select {
-	case ch <- lifecycleEvent{action: action, alert: alert}:
+	switch n.lifecycleQueue.Enqueue(lifecycleEvent{action: action, alert: alert}) {
+	case workqueue.Accepted:
 		n.observe("enqueued", 0)
-	default:
+	case workqueue.Closed:
+		n.observe("dropped", 0)
+	case workqueue.Full:
 		n.observe("dropped", 0)
 		slog.Warn(
 			"slack lifecycle queue full; dropping notification",
@@ -274,14 +255,17 @@ func (n *Notifier) enqueueLifecycle(action string, alert domainsystem.Alert) {
 	}
 }
 
-func (n *Notifier) lifecycleWorker() {
-	defer n.lifecycleWG.Done()
-	for item := range n.lifecycleQueue {
-		n.deliverLifecycle(item.action, item.alert)
+func (n *Notifier) lifecycleWorker(ctx context.Context, events <-chan lifecycleEvent, _ <-chan struct{}) {
+	for item := range events {
+		if ctx.Err() != nil {
+			n.observe("dropped", 0)
+			continue
+		}
+		n.deliverLifecycle(ctx, item.action, item.alert)
 	}
 }
 
-func (n *Notifier) deliverLifecycle(action string, alert domainsystem.Alert) {
+func (n *Notifier) deliverLifecycle(ctx context.Context, action string, alert domainsystem.Alert) {
 	rendered := alerttemplate.RenderLifecycle(action, alert)
 	body, err := json.Marshal(payload{
 		Text:    rendered.Subject,
@@ -303,7 +287,7 @@ func (n *Notifier) deliverLifecycle(action string, alert domainsystem.Alert) {
 	}
 
 	start := time.Now()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, n.webhookURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.webhookURL, bytes.NewReader(body))
 	if err != nil {
 		n.observe("failed", time.Since(start))
 		return

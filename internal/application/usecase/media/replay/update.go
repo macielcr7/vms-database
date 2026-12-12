@@ -27,6 +27,7 @@ func (uc UpdateUseCase) Execute(ctx context.Context, in UpdateInput) (bool, erro
 
 	dp := domainmedia.ReplaySessionUpdatePatch{
 		FileSize:                     in.Patch.FileSize,
+		SourceFrameRate:              in.Patch.SourceFrameRate,
 		Status:                       in.Patch.Status,
 		ConversionStatus:             in.Patch.ConversionStatus,
 		ExpectedConversionStatus:     in.Patch.ExpectedConversionStatus,
@@ -48,6 +49,7 @@ func (uc UpdateUseCase) Execute(ctx context.Context, in UpdateInput) (bool, erro
 
 	return uc.Repo.Update(ctx, in.ReplaySessionID, portsmedia.ReplaySessionUpdatePatch{
 		FileSize:                     dp.FileSize,
+		SourceFrameRate:              dp.SourceFrameRate,
 		Status:                       dp.Status,
 		ConversionStatus:             dp.ConversionStatus,
 		ExpectedConversionStatus:     dp.ExpectedConversionStatus,

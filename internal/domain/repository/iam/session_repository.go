@@ -12,6 +12,7 @@ type SessionRepository interface {
 	GetByID(ctx context.Context, sessionID uint64) (domainiam.UserSession, error)
 	GetByRefreshTokenHash(ctx context.Context, refreshTokenHash string) (domainiam.UserSession, error)
 	RotateRefreshToken(ctx context.Context, sessionID uint64, refreshTokenHash string, expiresAt time.Time) (bool, error)
+	RotateRefreshTokenIfCurrent(ctx context.Context, sessionID uint64, expectedHash, refreshTokenHash string, expiresAt time.Time) (bool, error)
 	LogoutSession(ctx context.Context, sessionID uint64) (bool, error)
 	LogoutUserSessions(ctx context.Context, userID uint64) (uint64, error)
 }

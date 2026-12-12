@@ -27,6 +27,7 @@ func (uc UpdateUseCase) Execute(ctx context.Context, in UpdateInput) (bool, erro
 
 	dp := domainmedia.RecordingUpdatePatch{
 		FileSize:                     in.Patch.FileSize,
+		SourceFrameRate:              in.Patch.SourceFrameRate,
 		DurationSeconds:              in.Patch.DurationSeconds,
 		Status:                       in.Patch.Status,
 		StatusMessage:                in.Patch.StatusMessage,
@@ -52,6 +53,7 @@ func (uc UpdateUseCase) Execute(ctx context.Context, in UpdateInput) (bool, erro
 
 	return uc.Repo.Update(ctx, in.RecordingID, portsmedia.RecordingUpdatePatch{
 		FileSize:                     dp.FileSize,
+		SourceFrameRate:              dp.SourceFrameRate,
 		DurationSeconds:              dp.DurationSeconds,
 		Status:                       dp.Status,
 		StatusMessage:                dp.StatusMessage,

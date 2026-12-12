@@ -34,7 +34,7 @@ JOIN dvrs d ON d.id = c.dvr_id
 WHERE c.id = ?
 `, cameraID)
 
-	item, err := scanCamera(row)
+	item, err := scanCamera(row, false)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return catalog.Camera{}, portscommon.ErrNotFound
@@ -61,7 +61,7 @@ ORDER BY c.channel ASC, c.id ASC
 
 	out := make([]catalog.Camera, 0)
 	for rows.Next() {
-		item, err := scanCamera(rows)
+		item, err := scanCamera(rows, false)
 		if err != nil {
 			return nil, err
 		}
@@ -114,7 +114,7 @@ func (r *Repository) List(ctx context.Context, filter portscatalog.CameraListFil
 	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
 SELECT c.id, c.dvr_id, c.channel, c.name, c.description, c.model, c.stream_type, c.status,
        c.recording_enabled, c.streaming_enabled, c.continuous_stream_enabled, c.created_at, c.updated_at,
-       COALESCE(d.condominium_id, 0) AS condominium_id
+       COALESCE(d.condominium_id, 0) AS condominium_id, d.name AS dvr_name
 FROM cameras c
 JOIN dvrs d ON d.id = c.dvr_id
 WHERE (? = 0 OR c.dvr_id = ?)
@@ -132,7 +132,7 @@ LIMIT ? OFFSET ?
 
 	out := make([]catalog.Camera, 0)
 	for rows.Next() {
-		item, err := scanCamera(rows)
+		item, err := scanCamera(rows, true)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -378,18 +378,19 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanCamera(r rowScanner) (catalog.Camera, error) {
+func scanCamera(r rowScanner, withDvrName bool) (catalog.Camera, error) {
 	var (
 		id, dvrID, condominiumID                                    uint64
 		channel                                                     int32
 		name                                                        string
+		dvrName                                                     sql.NullString
 		description, model                                          sql.NullString
 		streamType, status                                          sql.NullString
 		recordingEnabled, streamingEnabled, continuousStreamEnabled sql.NullBool
 		createdAt, updatedAt                                        sql.NullTime
 	)
 
-	err := r.Scan(
+	dest := []any{
 		&id,
 		&dvrID,
 		&channel,
@@ -404,7 +405,11 @@ func scanCamera(r rowScanner) (catalog.Camera, error) {
 		&createdAt,
 		&updatedAt,
 		&condominiumID,
-	)
+	}
+	if withDvrName {
+		dest = append(dest, &dvrName)
+	}
+	err := r.Scan(dest...)
 	if err != nil {
 		return catalog.Camera{}, err
 	}
@@ -412,6 +417,7 @@ func scanCamera(r rowScanner) (catalog.Camera, error) {
 	out := catalog.Camera{
 		ID:            id,
 		DvrID:         dvrID,
+		DvrName:       scanNullString(dvrName),
 		CondominiumID: condominiumID,
 		Channel:       int(channel),
 		Name:          name,

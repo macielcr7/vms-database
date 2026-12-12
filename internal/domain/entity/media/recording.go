@@ -16,6 +16,7 @@ type Recording struct {
 	UserID                 uint64
 	FileName               string
 	FilePath               string
+	SourceFrameRate        string
 	FileSize               uint64
 	DurationSeconds        uint32
 	StartTime              time.Time
@@ -84,6 +85,7 @@ func (p RecordingCreateParams) Validate() error {
 
 type RecordingUpdatePatch struct {
 	FileSize                     *uint64
+	SourceFrameRate              *string
 	DurationSeconds              *uint32
 	Status                       *string
 	StatusMessage                *string
@@ -104,6 +106,10 @@ type RecordingUpdatePatch struct {
 }
 
 func (p *RecordingUpdatePatch) Normalize() {
+	if p.SourceFrameRate != nil {
+		v := strings.TrimSpace(*p.SourceFrameRate)
+		p.SourceFrameRate = &v
+	}
 	if p.Status != nil {
 		v := strings.ToLower(strings.TrimSpace(*p.Status))
 		p.Status = &v
@@ -152,6 +158,9 @@ func (p *RecordingUpdatePatch) Normalize() {
 func (p RecordingUpdatePatch) Validate() error {
 	fe := validation.FieldErrors{}
 
+	if p.SourceFrameRate != nil && len(*p.SourceFrameRate) > 64 {
+		fe["source_frame_rate"] = "invalid"
+	}
 	if p.Status != nil {
 		type v struct {
 			Status string `valid:"required,in(pending|processing|completed|failed)"`

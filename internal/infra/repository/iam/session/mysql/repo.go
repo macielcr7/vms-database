@@ -131,15 +131,28 @@ LIMIT 1
 	return out, nil
 }
 
-func (r *Repository) RotateRefreshToken(ctx context.Context, sessionID uint64, refreshTokenHash string, expiresAt time.Time) (bool, error) {
-	res, err := r.db.ExecContext(ctx, `
+const updateSessionRefresh = `
 UPDATE user_sessions
 SET refresh_token_hash = ?,
     expires_at = ?,
     last_activity = CURRENT_TIMESTAMP,
     updated_at = CURRENT_TIMESTAMP
 WHERE id = ? AND is_active = TRUE
-`, refreshTokenHash, expiresAt.UTC(), sessionID)
+`
+
+func (r *Repository) RotateRefreshToken(ctx context.Context, sessionID uint64, refreshTokenHash string, expiresAt time.Time) (bool, error) {
+	return r.rotateRefreshToken(ctx, updateSessionRefresh, refreshTokenHash, expiresAt.UTC(), sessionID)
+}
+
+func (r *Repository) RotateRefreshTokenIfCurrent(ctx context.Context, sessionID uint64, expectedHash, refreshTokenHash string, expiresAt time.Time) (bool, error) {
+	return r.rotateRefreshToken(ctx, updateSessionRefresh+`
+  AND refresh_token_hash = ?
+  AND expires_at > CURRENT_TIMESTAMP
+`, refreshTokenHash, expiresAt.UTC(), sessionID, expectedHash)
+}
+
+func (r *Repository) rotateRefreshToken(ctx context.Context, query string, args ...any) (bool, error) {
+	res, err := r.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		if isDuplicateKeyErr(err) || mysqldb.IsDuplicateKeyErr(err) {
 			return false, portscommon.ErrConflict

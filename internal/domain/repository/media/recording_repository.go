@@ -24,6 +24,7 @@ type RecordingCreateParams struct {
 
 type RecordingUpdatePatch struct {
 	FileSize                     *uint64
+	SourceFrameRate              *string
 	DurationSeconds              *uint32
 	Status                       *string
 	StatusMessage                *string

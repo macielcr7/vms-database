@@ -2,23 +2,20 @@ package digest
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	domainsystem "github.com/macielcr7/vms-database/internal/domain/entity/system"
+	"github.com/macielcr7/vms-database/internal/infra/notification/workqueue"
 )
 
-type Handler func([]domainsystem.Alert)
+// Handler delivers a batch or accounts for its discard if ctx was canceled during shutdown.
+type Handler func(context.Context, []domainsystem.Alert)
 
 type Dispatcher struct {
-	queue    chan domainsystem.Alert
+	queue    *workqueue.Worker[domainsystem.Alert]
 	window   time.Duration
 	maxItems int
 	handler  Handler
-
-	mu     sync.RWMutex
-	closed bool
-	wg     sync.WaitGroup
 }
 
 func New(queueSize int, window time.Duration, maxItems int, handler Handler) *Dispatcher {
@@ -33,13 +30,11 @@ func New(queueSize int, window time.Duration, maxItems int, handler Handler) *Di
 	}
 
 	dispatcher := &Dispatcher{
-		queue:    make(chan domainsystem.Alert, queueSize),
 		window:   window,
 		maxItems: maxItems,
 		handler:  handler,
 	}
-	dispatcher.wg.Add(1)
-	go dispatcher.worker()
+	dispatcher.queue = workqueue.Start(queueSize, dispatcher.worker)
 	return dispatcher
 }
 
@@ -48,20 +43,7 @@ func (d *Dispatcher) Enqueue(alert domainsystem.Alert) bool {
 		return false
 	}
 
-	d.mu.RLock()
-	if d.closed {
-		d.mu.RUnlock()
-		return false
-	}
-	ch := d.queue
-	d.mu.RUnlock()
-
-	select {
-	case ch <- alert:
-		return true
-	default:
-		return false
-	}
+	return d.queue.Enqueue(alert) == workqueue.Accepted
 }
 
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
@@ -69,30 +51,16 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 		return nil
 	}
 
-	d.mu.Lock()
-	if !d.closed {
-		d.closed = true
-		close(d.queue)
-	}
-	d.mu.Unlock()
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		d.wg.Wait()
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	d.queue.Stop()
+	return d.queue.Wait(ctx)
 }
 
-func (d *Dispatcher) worker() {
-	defer d.wg.Done()
+// Context returns the lifetime of the delivery worker.
+func (d *Dispatcher) Context() context.Context {
+	return d.queue.Context()
+}
 
+func (d *Dispatcher) worker(ctx context.Context, items <-chan domainsystem.Alert, _ <-chan struct{}) {
 	var (
 		batch  []domainsystem.Alert
 		timer  *time.Timer
@@ -133,12 +101,12 @@ func (d *Dispatcher) worker() {
 		out := append([]domainsystem.Alert(nil), batch...)
 		batch = batch[:0]
 		stopTimer()
-		d.handler(out)
+		d.handler(ctx, out)
 	}
 
 	for {
 		select {
-		case alert, ok := <-d.queue:
+		case alert, ok := <-items:
 			if !ok {
 				flush()
 				if timer != nil {

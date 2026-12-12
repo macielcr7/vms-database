@@ -3,6 +3,9 @@ package email
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -184,5 +187,83 @@ func TestNotifier_RecordsFailure(t *testing.T) {
 	}
 	if !foundFailed {
 		t.Fatalf("expected failed metric, got %v", observer.status)
+	}
+}
+
+func TestNotifier_ShutdownCancelsSMTPDigestAndLifecycle(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	started := make(chan struct{}, 2)
+	canceled := make(chan error, 2)
+	for range 2 {
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			// The client waits for the SMTP greeting until shutdown closes its socket.
+			started <- struct{}{}
+			_, err = conn.Read(make([]byte, 1))
+			canceled <- err
+		}()
+	}
+
+	observer := &observerSpy{}
+	port := listener.Addr().(*net.TCPAddr).Port
+	notifier, err := New(Config{
+		Enabled: true, SMTPHost: "127.0.0.1", SMTPPort: port,
+		From: "alerts@example.test", To: "ops@example.test", Timeout: time.Minute,
+		DigestMaxItems: 1, QueueSize: 1, NotifyResolved: true,
+	}, observer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifier.NotifyAlertOpened(context.Background(), domainsystem.Alert{ID: 1})
+	notifier.NotifyAlertResolved(context.Background(), domainsystem.Alert{ID: 1})
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("SMTP connection did not start")
+		}
+	}
+	notifier.NotifyAlertOpened(context.Background(), domainsystem.Alert{ID: 2})
+	notifier.NotifyAlertResolved(context.Background(), domainsystem.Alert{ID: 2})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := notifier.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown() error = %v, want deadline exceeded", err)
+	}
+	for range 2 {
+		select {
+		case err := <-canceled:
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("SMTP socket read = %v, want EOF", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("SMTP connection was not canceled")
+		}
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := notifier.Shutdown(waitCtx); err != nil {
+		t.Fatalf("waiting for shutdown: %v", err)
+	}
+
+	observer.mu.Lock()
+	defer observer.mu.Unlock()
+	var dropped int
+	for _, status := range observer.status {
+		if status == "dropped" {
+			dropped++
+		}
+	}
+	if dropped != 2 || slices.Contains(observer.status, "sent") {
+		t.Fatalf("statuses = %v, want 2 drops and no deliveries", observer.status)
 	}
 }

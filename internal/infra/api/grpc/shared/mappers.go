@@ -115,6 +115,7 @@ func MapCoreDvr(d catalog.Dvr) *corepb.Dvr {
 		CreatedAt:       ToTimestamp(d.CreatedAt),
 		UpdatedAt:       ToTimestamp(d.UpdatedAt),
 		CondominiumId:   d.CondominiumID,
+		CondominiumName: d.CondominiumName,
 	}
 	return out
 }
@@ -135,6 +136,7 @@ func MapCoreCamera(c catalog.Camera) *corepb.Camera {
 		CreatedAt:               ToTimestamp(c.CreatedAt),
 		UpdatedAt:               ToTimestamp(c.UpdatedAt),
 		CondominiumId:           c.CondominiumID,
+		DvrName:                 c.DvrName,
 	}
 	return out
 }

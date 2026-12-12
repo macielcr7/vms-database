@@ -4,7 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 )
+
+// ReadinessTimeout leaves time to return the result within the one-second Kubernetes probe.
+const ReadinessTimeout = 750 * time.Millisecond
 
 type databasePinger interface {
 	PingContext(ctx context.Context) error
@@ -25,7 +29,9 @@ func NewHandler(metricsHandler http.Handler, db databasePinger, extras ...func(*
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		if err := db.PingContext(r.Context()); err != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), ReadinessTimeout)
+		defer cancel()
+		if err := db.PingContext(ctx); err != nil || ctx.Err() != nil {
 			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
 			return
 		}

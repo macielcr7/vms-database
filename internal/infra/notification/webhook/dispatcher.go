@@ -7,15 +7,25 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	domainsystem "github.com/macielcr7/vms-database/internal/domain/entity/system"
+	portscommon "github.com/macielcr7/vms-database/internal/domain/repository/common"
 	portssystem "github.com/macielcr7/vms-database/internal/domain/repository/system"
+	"github.com/macielcr7/vms-database/internal/infra/notification/workqueue"
+)
+
+const (
+	retriesPerPoll = 20
+	retryLease     = time.Minute
+	// This leaves room for a managed HTTP timeout of up to 30 seconds and persistence
+	// while keeping the entire attempt, including claim acquisition, inside the lease.
+	retryWorkTimeout = 45 * time.Second
 )
 
 type Config struct {
@@ -37,14 +47,9 @@ type Dispatcher struct {
 	envTarget *deliveryTarget
 	repo      webhookRepository
 	client    *http.Client
-	queue     chan deliveryEvent
-	retryStop chan struct{}
+	queue     *workqueue.Worker[deliveryEvent]
 	metrics   metricsObserver
 	retryPoll time.Duration
-
-	mu     sync.RWMutex
-	closed bool
-	wg     sync.WaitGroup
 }
 
 type payload struct {
@@ -102,12 +107,17 @@ type deliveryTarget struct {
 	MinSeverity      domainsystem.AlertSeverity
 }
 
+type retryClaim struct {
+	id        uint64
+	claimedAt time.Time
+}
+
 type webhookRepository interface {
 	ListActiveWebhookDispatchTargets(ctx context.Context) ([]domainsystem.WebhookDispatchTarget, error)
 	GetWebhookDispatchTarget(ctx context.Context, endpointID uint64) (domainsystem.WebhookDispatchTarget, error)
 	RecordWebhookDelivery(ctx context.Context, p portssystem.RecordWebhookDeliveryParams) (domainsystem.WebhookDelivery, error)
-	ClaimDueWebhookDeliveries(ctx context.Context, now time.Time, limit uint32, staleAfter time.Duration) ([]domainsystem.WebhookDelivery, error)
-	FinalizeWebhookDeliveryRetry(ctx context.Context, deliveryID uint64) error
+	ClaimDueWebhookDelivery(ctx context.Context, lease time.Duration) (domainsystem.WebhookDelivery, bool, error)
+	FinalizeWebhookDeliveryRetry(ctx context.Context, id uint64, claimedAt time.Time, lease time.Duration, outcome *portssystem.RecordWebhookDeliveryParams) (domainsystem.WebhookDelivery, error)
 }
 
 func New(cfg Config, repo webhookRepository, observer metricsObserver) (*Dispatcher, error) {
@@ -149,17 +159,10 @@ func New(cfg Config, repo webhookRepository, observer metricsObserver) (*Dispatc
 		envTarget: envTarget,
 		repo:      repo,
 		client:    &http.Client{},
-		queue:     make(chan deliveryEvent, queueSize),
-		retryStop: make(chan struct{}),
 		metrics:   observer,
 		retryPoll: retryPoll,
 	}
-	dispatcher.wg.Add(1)
-	go dispatcher.worker()
-	if repo != nil {
-		dispatcher.wg.Add(1)
-		go dispatcher.retryWorker()
-	}
+	dispatcher.queue = workqueue.Start(queueSize, dispatcher.worker)
 	return dispatcher, nil
 }
 
@@ -205,7 +208,7 @@ func (d *Dispatcher) SendManagedTest(ctx context.Context, endpointID uint64) (do
 	if target.Scope == domainsystem.WebhookDeliveryScopeManaged {
 		maxAttempts += target.RetryMaxAttempts
 	}
-	return d.deliverRequest(ctx, "test", 0, "system.webhook.test", body, target, 1, maxAttempts, nil), nil
+	return d.deliverRequest(ctx, d.queue.Context(), "test", 0, "system.webhook.test", body, target, 1, maxAttempts, nil), nil
 }
 
 func (d *Dispatcher) SendManagedAlertEvent(ctx context.Context, endpointID uint64, webhookEvent string, alert domainsystem.Alert) (domainsystem.WebhookDelivery, error) {
@@ -232,7 +235,7 @@ func (d *Dispatcher) SendManagedAlertEvent(ctx context.Context, endpointID uint6
 	if target.Scope == domainsystem.WebhookDeliveryScopeManaged {
 		maxAttempts += target.RetryMaxAttempts
 	}
-	return d.deliverRequest(ctx, "retry", alert.ID, webhookEvent, body, target, 1, maxAttempts, nil), nil
+	return d.deliverRequest(ctx, d.queue.Context(), "retry", alert.ID, webhookEvent, body, target, 1, maxAttempts, nil), nil
 }
 
 func (d *Dispatcher) enqueue(action string, alert domainsystem.Alert) {
@@ -240,19 +243,12 @@ func (d *Dispatcher) enqueue(action string, alert domainsystem.Alert) {
 		return
 	}
 
-	d.mu.RLock()
-	if d.closed {
-		d.mu.RUnlock()
-		d.observe(action, "dropped", 0)
-		return
-	}
-	ch := d.queue
-	d.mu.RUnlock()
-
-	select {
-	case ch <- deliveryEvent{name: action, alert: alert}:
+	switch d.queue.Enqueue(deliveryEvent{name: action, alert: alert}) {
+	case workqueue.Accepted:
 		d.observe(action, "enqueued", 0)
-	default:
+	case workqueue.Closed:
+		d.observe(action, "dropped", 0)
+	case workqueue.Full:
 		d.observe(action, "dropped", 0)
 		slog.Warn(
 			"alert webhook queue full; dropping notification",
@@ -269,76 +265,80 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 		return nil
 	}
 
-	d.mu.Lock()
-	if !d.closed {
-		d.closed = true
-		close(d.queue)
-		close(d.retryStop)
+	d.queue.Stop()
+	return d.queue.Wait(ctx)
+}
+
+func (d *Dispatcher) worker(ctx context.Context, events <-chan deliveryEvent, stopping <-chan struct{}) {
+	if d.repo != nil {
+		retryDone := make(chan struct{})
+		go func() {
+			defer close(retryDone)
+			d.retryWorker(ctx, stopping)
+		}()
+		defer func() { <-retryDone }()
 	}
-	d.mu.Unlock()
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		d.wg.Wait()
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	for event := range events {
+		if ctx.Err() != nil {
+			d.observe(event.name, "dropped", 0)
+			continue
+		}
+		d.deliver(ctx, event)
 	}
 }
 
-func (d *Dispatcher) worker() {
-	defer d.wg.Done()
-	for event := range d.queue {
-		d.deliver(event)
-	}
-}
-
-func (d *Dispatcher) retryWorker() {
-	defer d.wg.Done()
+func (d *Dispatcher) retryWorker(ctx context.Context, stopping <-chan struct{}) {
 	ticker := time.NewTicker(d.retryPoll)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-d.retryStop:
+		case <-stopping:
 			return
 		case <-ticker.C:
-			d.processDueRetries(context.Background())
+			for range retriesPerPoll {
+				select {
+				case <-stopping:
+					return
+				default:
+				}
+				if !d.processDueRetry(ctx) {
+					break
+				}
+			}
 		}
 	}
 }
 
-func (d *Dispatcher) processDueRetries(ctx context.Context) {
-	if d == nil || d.repo == nil {
-		return
-	}
-
-	items, err := d.repo.ClaimDueWebhookDeliveries(ctx, time.Now().UTC(), 20, 30*time.Second)
+func (d *Dispatcher) processDueRetry(ctx context.Context) bool {
+	attemptCtx, cancel := context.WithTimeout(ctx, retryWorkTimeout)
+	defer cancel()
+	delivery, reclaimed, err := d.repo.ClaimDueWebhookDelivery(attemptCtx, retryLease)
 	if err != nil {
-		slog.Warn(
-			"failed to claim webhook retries",
-			"event", "DATABASE_ALERT_WEBHOOK_FAILED",
-			"error", err,
-		)
-		return
+		if ctx.Err() == nil {
+			slog.Warn(
+				"failed to claim webhook retry",
+				"event", "DATABASE_ALERT_WEBHOOK_FAILED",
+				"error", err,
+			)
+		}
+		return false
+	}
+	if delivery.RetryClaimedAt == nil {
+		return false
 	}
 
-	for _, item := range items {
-		d.retryClaimedDelivery(ctx, item)
+	if reclaimed {
+		d.observe("retry", "resumed", 0)
 	}
+	d.retryClaimedDelivery(attemptCtx, delivery)
+	return true
 }
 
 func (d *Dispatcher) retryClaimedDelivery(ctx context.Context, delivery domainsystem.WebhookDelivery) {
-	if d.repo == nil {
-		return
-	}
+	claim := &retryClaim{id: delivery.ID, claimedAt: *delivery.RetryClaimedAt}
 	if delivery.EndpointID == nil || *delivery.EndpointID == 0 || delivery.PayloadJSON == nil || strings.TrimSpace(*delivery.PayloadJSON) == "" {
-		_ = d.repo.FinalizeWebhookDeliveryRetry(ctx, delivery.ID)
+		d.finalizeRetry(ctx, claim, nil)
 		return
 	}
 
@@ -363,13 +363,13 @@ func (d *Dispatcher) retryClaimedDelivery(ctx context.Context, delivery domainsy
 	if maxAttempts == 0 || maxAttempts < attemptNumber {
 		maxAttempts = attemptNumber
 	}
-	d.deliverRequest(ctx, "retry", delivery.AlertID, delivery.WebhookEvent, []byte(*delivery.PayloadJSON), target, attemptNumber, maxAttempts, &delivery.ID)
+	d.deliverRequest(ctx, ctx, "retry", delivery.AlertID, delivery.WebhookEvent, []byte(*delivery.PayloadJSON), target, attemptNumber, maxAttempts, claim)
 }
 
-func (d *Dispatcher) deliver(event deliveryEvent) {
+func (d *Dispatcher) deliver(ctx context.Context, event deliveryEvent) {
 	alert := event.alert
 	eventName := webhookEventName(event.name)
-	targets, err := d.resolveTargets(context.Background(), alert)
+	targets, err := d.resolveTargets(ctx, alert)
 	if err != nil {
 		d.observe(event.name, "failed", 0)
 		slog.Warn(
@@ -398,7 +398,11 @@ func (d *Dispatcher) deliver(event deliveryEvent) {
 	}
 
 	for _, target := range targets {
-		d.deliverToTarget(event.name, eventName, alert, body, target)
+		if ctx.Err() != nil {
+			d.observe(event.name, "dropped", 0)
+			return
+		}
+		d.deliverToTarget(ctx, event.name, eventName, alert, body, target)
 	}
 }
 
@@ -436,30 +440,15 @@ func (d *Dispatcher) resolveTargets(ctx context.Context, alert domainsystem.Aler
 	return targets, nil
 }
 
-func (d *Dispatcher) deliverToTarget(action string, eventName string, alert domainsystem.Alert, body []byte, target deliveryTarget) {
+func (d *Dispatcher) deliverToTarget(ctx context.Context, action string, eventName string, alert domainsystem.Alert, body []byte, target deliveryTarget) {
 	maxAttempts := uint32(1)
 	if target.Scope == domainsystem.WebhookDeliveryScopeManaged {
 		maxAttempts += target.RetryMaxAttempts
 	}
-	d.deliverRequest(context.Background(), action, alert.ID, eventName, body, target, 1, maxAttempts, nil)
+	d.deliverRequest(ctx, ctx, action, alert.ID, eventName, body, target, 1, maxAttempts, nil)
 }
 
-func (d *Dispatcher) deliverRequest(ctx context.Context, action string, alertID uint64, eventName string, body []byte, target deliveryTarget, attemptNumber uint32, maxAttempts uint32, retryOfDeliveryID *uint64) domainsystem.WebhookDelivery {
-	last := d.deliverSingleRequest(ctx, action, alertID, eventName, body, target, attemptNumber, maxAttempts, retryOfDeliveryID)
-	if retryOfDeliveryID != nil && d.repo != nil && last.ID > 0 {
-		if err := d.repo.FinalizeWebhookDeliveryRetry(context.Background(), *retryOfDeliveryID); err != nil {
-			slog.Warn(
-				"failed to finalize webhook retry delivery",
-				"event", "DATABASE_ALERT_WEBHOOK_FAILED",
-				"delivery_id", *retryOfDeliveryID,
-				"error", err,
-			)
-		}
-	}
-	return last
-}
-
-func (d *Dispatcher) deliverSingleRequest(ctx context.Context, action string, alertID uint64, eventName string, body []byte, target deliveryTarget, attemptNumber uint32, maxAttempts uint32, retryOfDeliveryID *uint64) domainsystem.WebhookDelivery {
+func (d *Dispatcher) deliverRequest(ctx context.Context, recordCtx context.Context, action string, alertID uint64, eventName string, body []byte, target deliveryTarget, attemptNumber uint32, maxAttempts uint32, claim *retryClaim) domainsystem.WebhookDelivery {
 	start := time.Now()
 	timeout := target.Timeout
 	if timeout <= 0 {
@@ -477,7 +466,7 @@ func (d *Dispatcher) deliverSingleRequest(ctx context.Context, action string, al
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target.URL, bytes.NewReader(body))
 	if err != nil {
 		d.observe(action, "failed", time.Since(start))
-		return d.recordDelivery(alertID, target, eventName, nil, time.Since(start), stringPtr(err.Error()), retryOfDeliveryID, attemptNumber, maxAttempts, nil, body)
+		return d.recordDelivery(recordCtx, alertID, target, eventName, nil, time.Since(start), stringPtr(err.Error()), claim, attemptNumber, maxAttempts, nil, body)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if target.BearerToken != "" {
@@ -494,19 +483,19 @@ func (d *Dispatcher) deliverSingleRequest(ctx context.Context, action string, al
 	duration := time.Since(start)
 	if err != nil {
 		d.observe(action, "failed", duration)
-		return d.recordDelivery(alertID, target, eventName, nil, duration, stringPtr(err.Error()), retryOfDeliveryID, attemptNumber, maxAttempts, nextAttemptAtForFailure(target, attemptNumber, maxAttempts), body)
+		return d.recordDelivery(recordCtx, alertID, target, eventName, nil, duration, stringPtr(err.Error()), claim, attemptNumber, maxAttempts, nextAttemptAtForFailure(target, attemptNumber, maxAttempts), body)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		d.observe(action, "failed", duration)
 		statusCode := uint32(resp.StatusCode)
-		return d.recordDelivery(alertID, target, eventName, &statusCode, duration, stringPtr(fmt.Sprintf("unexpected status code %d", resp.StatusCode)), retryOfDeliveryID, attemptNumber, maxAttempts, nextAttemptAtForFailure(target, attemptNumber, maxAttempts), body)
+		return d.recordDelivery(recordCtx, alertID, target, eventName, &statusCode, duration, stringPtr(fmt.Sprintf("unexpected status code %d", resp.StatusCode)), claim, attemptNumber, maxAttempts, nextAttemptAtForFailure(target, attemptNumber, maxAttempts), body)
 	}
 
 	d.observe(action, "sent", duration)
 	statusCode := uint32(resp.StatusCode)
-	return d.recordDelivery(alertID, target, eventName, &statusCode, duration, nil, retryOfDeliveryID, attemptNumber, maxAttempts, nil, body)
+	return d.recordDelivery(recordCtx, alertID, target, eventName, &statusCode, duration, nil, claim, attemptNumber, maxAttempts, nil, body)
 }
 
 func toDeliveryTarget(in domainsystem.WebhookDispatchTarget) deliveryTarget {
@@ -554,83 +543,85 @@ func nextAttemptAtForFailure(target deliveryTarget, attemptNumber uint32, maxAtt
 	return &next
 }
 
-func (d *Dispatcher) recordDelivery(alertID uint64, target deliveryTarget, webhookEvent string, httpStatus *uint32, duration time.Duration, errorMessage *string, retryOfDeliveryID *uint64, attemptNumber uint32, maxAttempts uint32, nextAttemptAt *time.Time, body []byte) domainsystem.WebhookDelivery {
-	retryBackoffSeconds := uint32(0)
-	if target.Scope == domainsystem.WebhookDeliveryScopeManaged {
-		retryBackoffSeconds = uint32(retryBackoff(target) / time.Second)
+func (d *Dispatcher) recordDelivery(ctx context.Context, alertID uint64, target deliveryTarget, webhookEvent string, httpStatus *uint32, duration time.Duration, errorMessage *string, claim *retryClaim, attemptNumber uint32, maxAttempts uint32, nextAttemptAt *time.Time, body []byte) domainsystem.WebhookDelivery {
+	params := portssystem.RecordWebhookDeliveryParams{
+		EndpointID:    target.EndpointID,
+		EndpointName:  target.Name,
+		EndpointURL:   target.URL,
+		EndpointScope: target.Scope,
+		AlertID:       alertID,
+		WebhookEvent:  webhookEvent,
+		Status:        deliveryStatusFromError(errorMessage),
+		HTTPStatus:    httpStatus,
+		DurationMs:    uint32(duration.Milliseconds()),
+		ErrorMessage:  errorMessage,
+		AttemptNumber: attemptNumber,
+		MaxAttempts:   maxAttempts,
+		NextAttemptAt: nextAttemptAt,
+		PayloadJSON:   stringPtr(string(body)),
+		AttemptedAt:   time.Now().UTC(),
 	}
-	payloadJSON := stringPtr(string(body))
-	if d.repo == nil {
-		return domainsystem.WebhookDelivery{
-			EndpointID:          target.EndpointID,
-			EndpointName:        target.Name,
-			EndpointURL:         target.URL,
-			EndpointScope:       target.Scope,
-			AlertID:             alertID,
-			WebhookEvent:        webhookEvent,
-			Status:              deliveryStatusFromError(errorMessage),
-			HTTPStatus:          httpStatus,
-			DurationMs:          uint32(duration.Milliseconds()),
-			ErrorMessage:        errorMessage,
-			RetryOfDeliveryID:   retryOfDeliveryID,
-			AttemptNumber:       attemptNumber,
-			MaxAttempts:         maxAttempts,
-			RetryBackoffSeconds: retryBackoffSeconds,
-			NextAttemptAt:       nextAttemptAt,
-			PayloadJSON:         payloadJSON,
-			AttemptedAt:         time.Now().UTC(),
-		}
+	if claim != nil {
+		params.RetryOfDeliveryID = &claim.id
+	}
+	if target.Scope == domainsystem.WebhookDeliveryScopeManaged {
+		params.RetryBackoffSeconds = uint32(retryBackoff(target) / time.Second)
 	}
 
-	item, err := d.repo.RecordWebhookDelivery(context.Background(), portssystem.RecordWebhookDeliveryParams{
-		EndpointID:          target.EndpointID,
-		EndpointName:        target.Name,
-		EndpointURL:         target.URL,
-		EndpointScope:       target.Scope,
-		AlertID:             alertID,
-		WebhookEvent:        webhookEvent,
-		Status:              deliveryStatusFromError(errorMessage),
-		HTTPStatus:          httpStatus,
-		DurationMs:          uint32(duration.Milliseconds()),
-		ErrorMessage:        errorMessage,
-		RetryOfDeliveryID:   retryOfDeliveryID,
-		AttemptNumber:       attemptNumber,
-		MaxAttempts:         maxAttempts,
-		RetryBackoffSeconds: retryBackoffSeconds,
-		NextAttemptAt:       nextAttemptAt,
-		PayloadJSON:         payloadJSON,
-		AttemptedAt:         time.Now().UTC(),
-	})
-	if err != nil {
-		slog.Warn(
-			"failed to record webhook delivery",
-			"event", "DATABASE_ALERT_WEBHOOK_FAILED",
-			"alert_id", alertID,
-			"webhook_event", webhookEvent,
-			"webhook_target", target.Name,
-			"error", err,
-		)
-		return domainsystem.WebhookDelivery{
-			EndpointID:          target.EndpointID,
-			EndpointName:        target.Name,
-			EndpointURL:         target.URL,
-			EndpointScope:       target.Scope,
-			AlertID:             alertID,
-			WebhookEvent:        webhookEvent,
-			Status:              deliveryStatusFromError(errorMessage),
-			HTTPStatus:          httpStatus,
-			DurationMs:          uint32(duration.Milliseconds()),
-			ErrorMessage:        errorMessage,
-			RetryOfDeliveryID:   retryOfDeliveryID,
-			AttemptNumber:       attemptNumber,
-			MaxAttempts:         maxAttempts,
-			RetryBackoffSeconds: retryBackoffSeconds,
-			NextAttemptAt:       nextAttemptAt,
-			PayloadJSON:         payloadJSON,
-			AttemptedAt:         time.Now().UTC(),
+	if d.repo != nil && ctx.Err() == nil {
+		if claim != nil {
+			if item, err := d.finalizeRetry(ctx, claim, &params); err == nil {
+				return item
+			}
+		} else {
+			item, err := d.repo.RecordWebhookDelivery(ctx, params)
+			if err == nil {
+				return item
+			}
+			slog.Warn(
+				"failed to record webhook delivery",
+				"event", "DATABASE_ALERT_WEBHOOK_FAILED",
+				"alert_id", alertID,
+				"webhook_event", webhookEvent,
+				"webhook_target", target.Name,
+				"error", err,
+			)
 		}
 	}
-	return item
+	return domainsystem.WebhookDelivery{
+		EndpointID:          params.EndpointID,
+		EndpointName:        params.EndpointName,
+		EndpointURL:         params.EndpointURL,
+		EndpointScope:       params.EndpointScope,
+		AlertID:             params.AlertID,
+		WebhookEvent:        params.WebhookEvent,
+		Status:              params.Status,
+		HTTPStatus:          params.HTTPStatus,
+		DurationMs:          params.DurationMs,
+		ErrorMessage:        params.ErrorMessage,
+		RetryOfDeliveryID:   params.RetryOfDeliveryID,
+		AttemptNumber:       params.AttemptNumber,
+		MaxAttempts:         params.MaxAttempts,
+		RetryBackoffSeconds: params.RetryBackoffSeconds,
+		NextAttemptAt:       params.NextAttemptAt,
+		PayloadJSON:         params.PayloadJSON,
+		AttemptedAt:         params.AttemptedAt,
+	}
+}
+
+func (d *Dispatcher) finalizeRetry(ctx context.Context, claim *retryClaim, outcome *portssystem.RecordWebhookDeliveryParams) (domainsystem.WebhookDelivery, error) {
+	item, err := d.repo.FinalizeWebhookDeliveryRetry(ctx, claim.id, claim.claimedAt, retryLease, outcome)
+	if errors.Is(err, portscommon.ErrConflict) {
+		d.observe("retry", "claim_lost", 0)
+	} else if err != nil && ctx.Err() == nil {
+		slog.Warn(
+			"failed to finalize webhook retry delivery",
+			"event", "DATABASE_ALERT_WEBHOOK_FAILED",
+			"delivery_id", claim.id,
+			"error", err,
+		)
+	}
+	return item, err
 }
 
 func deliveryStatusFromError(errorMessage *string) domainsystem.WebhookDeliveryStatus {

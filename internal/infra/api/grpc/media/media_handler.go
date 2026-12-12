@@ -24,6 +24,7 @@ import (
 type MediaHandler struct {
 	mediapb.UnimplementedVmsDatabaseMediaServiceServer
 
+	maintenance           portsmedia.MediaMaintenanceRepository
 	ucCreateRecording     usecaserecording.CreateUseCase
 	ucListRecording       usecaserecording.ListUseCase
 	ucGetRecording        usecaserecording.GetUseCase

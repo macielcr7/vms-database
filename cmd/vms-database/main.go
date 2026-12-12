@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/macielcr7/vms-database/internal/app"
@@ -41,12 +44,15 @@ import (
 	mysqlevidenceartifact "github.com/macielcr7/vms-database/internal/infra/repository/media/evidence_artifact/mysql"
 	mysqllivestreamsession "github.com/macielcr7/vms-database/internal/infra/repository/media/live_stream_session/mysql"
 	mysqllivewalllayout "github.com/macielcr7/vms-database/internal/infra/repository/media/live_wall_layout/mysql"
+	mysqlmediamaintenance "github.com/macielcr7/vms-database/internal/infra/repository/media/maintenance/mysql"
 	mysqlperiodrecording "github.com/macielcr7/vms-database/internal/infra/repository/media/period_recording/mysql"
+	mysqlperiodrun "github.com/macielcr7/vms-database/internal/infra/repository/media/period_run/mysql"
 	mysqlrecording "github.com/macielcr7/vms-database/internal/infra/repository/media/recording/mysql"
 	mysqlrecordingpolicy "github.com/macielcr7/vms-database/internal/infra/repository/media/recording_policy/mysql"
 	mysqlrecordingpolicybinding "github.com/macielcr7/vms-database/internal/infra/repository/media/recording_policy_binding/mysql"
 	mysqlrecordingschedule "github.com/macielcr7/vms-database/internal/infra/repository/media/recording_schedule/mysql"
 	mysqlreplay "github.com/macielcr7/vms-database/internal/infra/repository/media/replay_session/mysql"
+	mysqlschedulerun "github.com/macielcr7/vms-database/internal/infra/repository/media/schedule_run/mysql"
 	mysqlsystemalert "github.com/macielcr7/vms-database/internal/infra/repository/system/system_alert/mysql"
 	mysqlsystemconfig "github.com/macielcr7/vms-database/internal/infra/repository/system/system_config/mysql"
 	mysqlsystemwebhook "github.com/macielcr7/vms-database/internal/infra/repository/system/system_webhook/mysql"
@@ -54,9 +60,6 @@ import (
 	adaptertime "github.com/macielcr7/vms-database/internal/infra/time"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
-	"google.golang.org/grpc/health/grpc_health_v1"
-	"log/slog"
 )
 
 func main() {
@@ -75,6 +78,9 @@ func main() {
 		return
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}))
@@ -86,7 +92,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	shutdownOTEL, err := otelsetup.Setup(context.Background(), "vms-database")
+	shutdownOTEL, err := otelsetup.Setup(ctx, "vms-database")
 	if err != nil {
 		logger.Error("otel setup failed", "err", err)
 		os.Exit(1)
@@ -99,7 +105,7 @@ func main() {
 		}
 	}()
 
-	db, err := mysql.Open(cfg.MySQLDSN)
+	db, err := mysql.OpenContext(ctx, cfg.MySQLDSN)
 	if err != nil {
 		logger.Error("mysql open failed", "err", err)
 		os.Exit(1)
@@ -280,10 +286,6 @@ func main() {
 		),
 	)
 
-	healthSrv := health.NewServer()
-	healthSrv.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
-	grpc_health_v1.RegisterHealthServer(srv, healthSrv)
-
 	deps := grpciface.Deps{
 		Condominiums: mysqlcondominium.New(db),
 		Dvrs:         mysqldvr.New(db),
@@ -301,14 +303,17 @@ func main() {
 		ActivityLogs:       mysqlactivitylog.New(db),
 
 		Recordings:              mysqlrecording.New(db),
+		MediaMaintenance:        mysqlmediamaintenance.New(db),
 		ReplaySessions:          mysqlreplay.New(db),
 		PeriodRecordings:        mysqlperiodrecording.New(db),
+		PeriodRuns:              mysqlperiodrun.New(db),
 		LiveStreamSessions:      mysqllivestreamsession.New(db),
 		LiveWallLayouts:         mysqllivewalllayout.New(db),
 		CameraGroups:            mysqlcameragroup.New(db),
 		RecordingPolicies:       mysqlrecordingpolicy.New(db),
 		RecordingPolicyBindings: mysqlrecordingpolicybinding.New(db),
 		RecordingSchedules:      mysqlrecordingschedule.New(db),
+		ScheduleRuns:            mysqlschedulerun.New(db),
 		BulkOperationJobs:       mysqlbulkoperationjob.New(db),
 		EvidenceArtifacts:       mysqlevidenceartifact.New(db),
 
@@ -333,15 +338,8 @@ func main() {
 		})
 	}
 
-	observabilityHandler, err := httpobservability.NewHandler(metricsRegistry.Handler(), db, registrars...)
-	if err != nil {
-		logger.Error("observability handler init failed", "err", err)
-		os.Exit(1)
-	}
-
 	metricsServer := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.MetricsPort),
-		Handler:           observabilityHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -350,7 +348,14 @@ func main() {
 		logger.Error("app init failed", "err", err)
 		os.Exit(1)
 	}
-	if err := a.Run(); err != nil {
+	observabilityHandler, err := httpobservability.NewHandler(metricsRegistry.Handler(), a.Readiness(), registrars...)
+	if err != nil {
+		logger.Error("observability handler init failed", "err", err)
+		os.Exit(1)
+	}
+	metricsServer.Handler = observabilityHandler
+
+	if err := a.RunContext(ctx); err != nil {
 		logger.Error("app run failed", "err", err)
 		os.Exit(1)
 	}

@@ -146,6 +146,7 @@ func (h *MediaHandler) UpdateRecording(ctx context.Context, req *mediapb.UpdateR
 	}
 
 	var patch portsmedia.RecordingUpdatePatch
+	patch.SourceFrameRate = req.SourceFrameRate
 	if req.FileSize != nil {
 		v := req.GetFileSize()
 		patch.FileSize = &v

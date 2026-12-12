@@ -12,7 +12,7 @@ require (
 )
 
 require (
-	github.com/macielcr7/vms-proto-go v0.1.0
+	github.com/macielcr7/vms-proto-go v0.2.0
 	github.com/prometheus/client_golang v1.19.1
 	github.com/prometheus/client_model v0.5.0
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.67.0

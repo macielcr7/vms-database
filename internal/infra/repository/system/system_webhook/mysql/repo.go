@@ -211,7 +211,16 @@ func (r *Repository) DeleteWebhookEndpoint(ctx context.Context, endpointID uint6
 	return rowsAffected > 0, nil
 }
 
+type deliveryStore interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) mysqldb.RowScanner
+}
+
 func (r *Repository) RecordWebhookDelivery(ctx context.Context, p portssystem.RecordWebhookDeliveryParams) (domainsystem.WebhookDelivery, error) {
+	return recordWebhookDelivery(ctx, r.db, p)
+}
+
+func recordWebhookDelivery(ctx context.Context, db deliveryStore, p portssystem.RecordWebhookDeliveryParams) (domainsystem.WebhookDelivery, error) {
 	attemptNumber := p.AttemptNumber
 	if attemptNumber == 0 {
 		attemptNumber = 1
@@ -221,7 +230,7 @@ func (r *Repository) RecordWebhookDelivery(ctx context.Context, p portssystem.Re
 		maxAttempts = attemptNumber
 	}
 
-	res, err := r.db.ExecContext(ctx, `
+	res, err := db.ExecContext(ctx, `
 INSERT INTO system_webhook_deliveries (
   endpoint_id, endpoint_name, endpoint_url, endpoint_scope, alert_id, webhook_event,
   status, http_status, duration_ms, error_message, retry_of_delivery_id, attempt_number,
@@ -256,11 +265,11 @@ INSERT INTO system_webhook_deliveries (
 	if err != nil {
 		return domainsystem.WebhookDelivery{}, err
 	}
-	return r.getWebhookDelivery(ctx, uint64(id))
+	return getWebhookDelivery(ctx, db, uint64(id))
 }
 
 func (r *Repository) GetWebhookDelivery(ctx context.Context, deliveryID uint64) (domainsystem.WebhookDelivery, error) {
-	return r.getWebhookDelivery(ctx, deliveryID)
+	return getWebhookDelivery(ctx, r.db, deliveryID)
 }
 
 func (r *Repository) ListWebhookDeliveries(ctx context.Context, filter portssystem.ListWebhookDeliveriesFilter) ([]domainsystem.WebhookDelivery, error) {
@@ -371,8 +380,8 @@ FOR UPDATE
 	return scanWebhookEndpointRow(row)
 }
 
-func (r *Repository) getWebhookDelivery(ctx context.Context, deliveryID uint64) (domainsystem.WebhookDelivery, error) {
-	row := r.db.QueryRowContext(ctx, `
+func getWebhookDelivery(ctx context.Context, db deliveryStore, deliveryID uint64) (domainsystem.WebhookDelivery, error) {
+	row := db.QueryRowContext(ctx, `
 SELECT
   id, endpoint_id, endpoint_name, endpoint_url, endpoint_scope, alert_id, webhook_event,
   status, http_status, duration_ms, error_message, retry_of_delivery_id, attempt_number,
@@ -383,87 +392,84 @@ WHERE id = ?
 	return scanWebhookDelivery(row)
 }
 
-func (r *Repository) ClaimDueWebhookDeliveries(ctx context.Context, now time.Time, limit uint32, staleAfter time.Duration) ([]domainsystem.WebhookDelivery, error) {
-	if limit == 0 {
-		limit = 20
-	}
-	if staleAfter <= 0 {
-		staleAfter = time.Minute
-	}
-
+// ClaimDueWebhookDelivery reserves one retry and reports whether an expired claim was reclaimed.
+func (r *Repository) ClaimDueWebhookDelivery(ctx context.Context, lease time.Duration) (domainsystem.WebhookDelivery, bool, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return domainsystem.WebhookDelivery{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, `
-SELECT
-  id, endpoint_id, endpoint_name, endpoint_url, endpoint_scope, alert_id, webhook_event,
-  status, http_status, duration_ms, error_message, retry_of_delivery_id, attempt_number,
-  max_attempts, retry_backoff_seconds, next_attempt_at, retry_claimed_at, payload_json, attempted_at, created_at
+	var id uint64
+	var previousClaim sql.NullTime
+	err = tx.QueryRowContext(ctx, `
+SELECT id, retry_claimed_at
 FROM system_webhook_deliveries
 WHERE status = 'failed'
-  AND next_attempt_at IS NOT NULL
-  AND next_attempt_at <= ?
-  AND (retry_claimed_at IS NULL OR retry_claimed_at <= ?)
+  AND next_attempt_at <= UTC_TIMESTAMP()
+  AND (retry_claimed_at IS NULL OR retry_claimed_at <= UTC_TIMESTAMP() - INTERVAL ? SECOND)
 ORDER BY next_attempt_at ASC, id ASC
-LIMIT ?
+LIMIT 1
 FOR UPDATE
-`, now.UTC(), now.UTC().Add(-staleAfter), limit)
+`, int64(lease/time.Second)).Scan(&id, &previousClaim)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domainsystem.WebhookDelivery{}, false, nil
+	}
 	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	items := make([]domainsystem.WebhookDelivery, 0)
-	ids := make([]uint64, 0)
-	for rows.Next() {
-		item, scanErr := scanWebhookDelivery(rows)
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		items = append(items, item)
-		ids = append(ids, item.ID)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(ids) == 0 {
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return items, nil
+		return domainsystem.WebhookDelivery{}, false, err
 	}
 
-	placeholders := make([]string, 0, len(ids))
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, now.UTC())
-	for _, id := range ids {
-		placeholders = append(placeholders, "?")
-		args = append(args, id)
+	// Use the database clock and the stored DATETIME precision for the ownership check.
+	if _, err := tx.ExecContext(ctx, `
+UPDATE system_webhook_deliveries
+SET retry_claimed_at = UTC_TIMESTAMP()
+WHERE id = ?
+`, id); err != nil {
+		return domainsystem.WebhookDelivery{}, false, err
 	}
-	query := `UPDATE system_webhook_deliveries SET retry_claimed_at = ? WHERE id IN (` + strings.Join(placeholders, ",") + `)`
-	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-		return nil, err
-	}
-
-	for idx := range items {
-		value := now.UTC()
-		items[idx].RetryClaimedAt = &value
+	item, err := getWebhookDelivery(ctx, tx, id)
+	if err != nil {
+		return domainsystem.WebhookDelivery{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return domainsystem.WebhookDelivery{}, false, err
 	}
-	return items, nil
+	return item, previousClaim.Valid, nil
 }
 
-func (r *Repository) FinalizeWebhookDeliveryRetry(ctx context.Context, deliveryID uint64) error {
-	res, err := r.db.ExecContext(ctx, `
+// FinalizeWebhookDeliveryRetry completes an owned retry and atomically records its outcome.
+// A nil outcome clears a retry for an unusable delivery without recording a new attempt.
+func (r *Repository) FinalizeWebhookDeliveryRetry(ctx context.Context, id uint64, claimedAt time.Time, lease time.Duration, outcome *portssystem.RecordWebhookDeliveryParams) (domainsystem.WebhookDelivery, error) {
+	if outcome == nil {
+		return domainsystem.WebhookDelivery{}, finalizeWebhookDeliveryRetry(ctx, r.db, id, claimedAt, lease)
+	}
+
+	var item domainsystem.WebhookDelivery
+	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		if err := finalizeWebhookDeliveryRetry(ctx, tx, id, claimedAt, lease); err != nil {
+			return err
+		}
+		params := *outcome
+		params.RetryOfDeliveryID = &id
+		var err error
+		item, err = recordWebhookDelivery(ctx, tx, params)
+		return err
+	})
+	if err != nil {
+		return domainsystem.WebhookDelivery{}, err
+	}
+	return item, nil
+}
+
+func finalizeWebhookDeliveryRetry(ctx context.Context, db deliveryStore, id uint64, claimedAt time.Time, lease time.Duration) error {
+	res, err := db.ExecContext(ctx, `
 UPDATE system_webhook_deliveries
 SET next_attempt_at = NULL, retry_claimed_at = NULL
 WHERE id = ?
-`, deliveryID)
+  AND retry_claimed_at = ?
+  AND retry_claimed_at > UTC_TIMESTAMP() - INTERVAL ? SECOND
+  AND next_attempt_at IS NOT NULL
+`, id, claimedAt.UTC(), int64(lease/time.Second))
 	if err != nil {
 		return err
 	}
@@ -472,7 +478,7 @@ WHERE id = ?
 		return err
 	}
 	if rowsAffected == 0 {
-		return portscommon.ErrNotFound
+		return portscommon.ErrConflict
 	}
 	return nil
 }

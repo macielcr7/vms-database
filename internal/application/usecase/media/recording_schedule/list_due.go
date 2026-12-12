@@ -28,5 +28,5 @@ func (uc ListDueUseCase) Execute(ctx context.Context, in ListDueInput) ([]domain
 		now = time.Now().UTC()
 	}
 
-	return uc.Repo.ListDue(ctx, now.UTC(), in.Limit)
+	return uc.Repo.ListDue(ctx, now.UTC(), min(in.Limit, 1000))
 }

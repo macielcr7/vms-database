@@ -73,11 +73,13 @@ func (r *Repository) List(ctx context.Context, filter portsmedia.RecordingSchedu
 	}
 
 	whereSQL, args := buildRecordingScheduleFilters(filter, "rs")
-	query := recordingScheduleEffectiveQuery(fmt.Sprintf(`
-%s
-ORDER BY %s
-LIMIT ? OFFSET ?
-`, whereSQL, buildRecordingScheduleOrder(p.Sort, p.Order, "rs")))
+	orderSQL := buildRecordingScheduleOrder(p.Sort, p.Order, "rs")
+	query := recordingScheduleEffectiveQuery(fmt.Sprintf(`(
+  SELECT rs.* FROM recording_schedules rs
+  %s
+  ORDER BY %s
+  LIMIT ? OFFSET ?
+)`, whereSQL, orderSQL), "ORDER BY "+orderSQL)
 	args = append(args, perPage, offset)
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
@@ -150,71 +152,16 @@ func (r *Repository) Delete(ctx context.Context, scheduleID uint64) (bool, error
 }
 
 func (r *Repository) ListDue(ctx context.Context, now time.Time, limit uint32) ([]domainmedia.RecordingSchedule, error) {
-	rows, err := r.db.QueryContext(ctx, `
-SELECT
-  rs.id,
-  rs.dvr_id,
-  rs.camera_id,
-  rs.user_id,
-  rs.schedule_name,
-  CASE
-    WHEN schedule_binding.id IS NOT NULL THEN schedule_binding.recording_policy_id
-    ELSE COALESCE(
-      camera_binding.recording_policy_id,
-      group_binding.recording_policy_id
-    )
-  END AS profile_id,
-  CASE
-    WHEN schedule_binding.id IS NOT NULL THEN COALESCE(
-      schedule_binding.retention_days,
-      schedule_policy.retention_days
-    )
-    ELSE COALESCE(
-      camera_binding.retention_days,
-      camera_policy.retention_days,
-      group_binding.retention_days,
-      group_policy.retention_days
-    )
-  END AS retention_days,
-  rs.enabled,
-  rs.start_time,
-  rs.end_time,
-  rs.days_of_week,
-  rs.status,
-  rs.last_run_time,
-  rs.next_run_time,
-  rs.created_at,
-  rs.updated_at
-FROM recording_schedules rs
-LEFT JOIN recording_policy_bindings schedule_binding
-  ON schedule_binding.scope_kind = 'recording_schedule'
- AND schedule_binding.scope_id = rs.id
-LEFT JOIN recording_policies schedule_policy
-  ON schedule_policy.id = schedule_binding.recording_policy_id
-LEFT JOIN recording_policy_bindings camera_binding
-  ON camera_binding.scope_kind = 'camera'
- AND camera_binding.scope_id = rs.camera_id
-LEFT JOIN recording_policies camera_policy
-  ON camera_policy.id = camera_binding.recording_policy_id
-LEFT JOIN recording_policy_bindings group_binding
-  ON group_binding.id = (
-    SELECT rpb.id
-    FROM recording_policy_bindings rpb
-    JOIN camera_groups cg ON cg.id = rpb.scope_id
-    WHERE rpb.scope_kind = 'camera_group'
-      AND cg.dvr_id = rs.dvr_id
-      AND JSON_CONTAINS(cg.camera_ids_json, JSON_ARRAY(rs.camera_id))
-    ORDER BY rpb.updated_at DESC, rpb.id DESC
-    LIMIT 1
-  )
-LEFT JOIN recording_policies group_policy
-  ON group_policy.id = group_binding.recording_policy_id
-WHERE rs.enabled = TRUE
-  AND rs.status = 'active'
-  AND (rs.next_run_time IS NULL OR rs.next_run_time <= ?)
-ORDER BY COALESCE(rs.next_run_time, rs.created_at) ASC, rs.id ASC
-LIMIT ?
-`, now.UTC(), sanitizeLimit(limit))
+	const orderSQL = "COALESCE(rs.next_run_time, rs.created_at) ASC, rs.id ASC"
+	query := recordingScheduleEffectiveQuery(`(
+  SELECT rs.* FROM recording_schedules rs
+  WHERE rs.enabled = TRUE
+    AND rs.status = 'active'
+    AND (rs.next_run_time IS NULL OR rs.next_run_time <= ?)
+  ORDER BY `+orderSQL+`
+  LIMIT ?
+)`, "ORDER BY "+orderSQL)
+	rows, err := r.db.QueryContext(ctx, query, now.UTC(), sanitizeLimit(limit))
 	if err != nil {
 		return nil, err
 	}
@@ -256,9 +203,7 @@ WHERE id = ?
 }
 
 func (r *Repository) getByID(ctx context.Context, scheduleID uint64) (domainmedia.RecordingSchedule, error) {
-	row := r.db.QueryRowContext(ctx, recordingScheduleEffectiveQuery(`
-WHERE rs.id = ?
-`), scheduleID)
+	row := r.db.QueryRowContext(ctx, recordingScheduleEffectiveQuery("recording_schedules", "WHERE rs.id = ?"), scheduleID)
 	return scanSchedule(row)
 }
 
@@ -348,7 +293,9 @@ func buildRecordingScheduleOrder(sort, order, tableAlias string) string {
 	return fmt.Sprintf("%s %s, id DESC", column, direction)
 }
 
-func recordingScheduleEffectiveQuery(suffix string) string {
+// Policy bindings match at most once per scope, so a page can be selected
+// before the policy joins. The outer query restores the requested ordering.
+func recordingScheduleEffectiveQuery(source, suffix string) string {
 	return fmt.Sprintf(`
 SELECT
   rs.id,
@@ -384,7 +331,7 @@ SELECT
   rs.next_run_time,
   rs.created_at,
   rs.updated_at
-FROM recording_schedules rs
+FROM %s rs
 LEFT JOIN recording_policy_bindings schedule_binding
   ON schedule_binding.scope_kind = 'recording_schedule'
  AND schedule_binding.scope_id = rs.id
@@ -395,20 +342,22 @@ LEFT JOIN recording_policy_bindings camera_binding
  AND camera_binding.scope_id = rs.camera_id
 LEFT JOIN recording_policies camera_policy
   ON camera_policy.id = camera_binding.recording_policy_id
-LEFT JOIN recording_policy_bindings group_binding
-  ON group_binding.id = (
-    SELECT rpb.id
-    FROM recording_policy_bindings rpb
-    JOIN camera_groups cg ON cg.id = rpb.scope_id
-    WHERE rpb.scope_kind = 'camera_group'
-      AND cg.dvr_id = rs.dvr_id
-      AND JSON_CONTAINS(cg.camera_ids_json, JSON_ARRAY(rs.camera_id))
-    ORDER BY rpb.updated_at DESC, rpb.id DESC
-    LIMIT 1
-  )
+LEFT JOIN LATERAL (
+  SELECT rpb.recording_policy_id, rpb.retention_days
+  FROM recording_policy_bindings rpb
+  JOIN camera_groups cg ON cg.id = rpb.scope_id
+  WHERE schedule_binding.id IS NULL
+    AND (camera_binding.recording_policy_id IS NULL OR
+         (camera_binding.retention_days IS NULL AND camera_policy.retention_days IS NULL))
+    AND rpb.scope_kind = 'camera_group'
+    AND cg.dvr_id = rs.dvr_id
+    AND JSON_CONTAINS(cg.camera_ids_json, JSON_ARRAY(rs.camera_id))
+  ORDER BY rpb.updated_at DESC, rpb.id DESC
+  LIMIT 1
+) group_binding ON TRUE
 LEFT JOIN recording_policies group_policy
   ON group_policy.id = group_binding.recording_policy_id
-%s`, suffix)
+%s`, source, suffix)
 }
 
 type rowScanner interface {

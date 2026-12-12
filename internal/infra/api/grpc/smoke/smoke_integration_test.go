@@ -522,6 +522,51 @@ func TestSmoke_VmsDatabase(t *testing.T) {
 			t.Fatalf("GetSessionByRefreshTokenHash(new hash): %v", err)
 		}
 	}
+	currentRefreshHash := refreshHash2
+	t.Run("conditional refresh", func(t *testing.T) {
+		ctx, cancel := rpcCtx(10 * time.Second)
+		defer cancel()
+		type rotation struct {
+			updated bool
+			hash    string
+			err     error
+		}
+		results := make(chan rotation, 2)
+		start := make(chan struct{})
+		for _, hash := range []string{randomHex(t, 32), randomHex(t, 32)} {
+			go func() {
+				<-start
+				response, err := auth.RotateSessionRefreshTokenIfCurrent(ctx, &authpb.RotateSessionRefreshTokenIfCurrentRequest{
+					SessionId:                sessionID,
+					ExpectedRefreshTokenHash: refreshHash2,
+					RefreshTokenHash:         hash,
+					ExpiresAt:                timestamppb.New(expiresAt.Add(48 * time.Hour)),
+				})
+				results <- rotation{updated: response.GetUpdated(), hash: hash, err: err}
+			}()
+		}
+		close(start)
+		winners := 0
+		for range 2 {
+			result := <-results
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			if result.updated {
+				winners++
+				currentRefreshHash = result.hash
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("expected one conditional rotation, got %d", winners)
+		}
+		session, err := auth.GetSessionByRefreshTokenHash(ctx, &authpb.GetSessionByRefreshTokenHashRequest{
+			RefreshTokenHash: currentRefreshHash,
+		})
+		if err != nil || session.GetSessionId() != sessionID {
+			t.Fatalf("winner hash: session=%d want %d err=%v", session.GetSessionId(), sessionID, err)
+		}
+	})
 	{
 		ctx, cancel := rpcCtx(10 * time.Second)
 		defer cancel()
@@ -539,7 +584,7 @@ func TestSmoke_VmsDatabase(t *testing.T) {
 		defer cancel()
 
 		_, err := auth.GetSessionByRefreshTokenHash(ctx, &authpb.GetSessionByRefreshTokenHashRequest{
-			RefreshTokenHash: refreshHash2,
+			RefreshTokenHash: currentRefreshHash,
 		})
 		if status.Code(err) != codes.NotFound {
 			t.Fatalf("GetSessionByRefreshTokenHash(after logout): code=%v err=%v want %v", status.Code(err), err, codes.NotFound)

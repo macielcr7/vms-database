@@ -64,6 +64,4 @@ type SystemWebhookRepository interface {
 	RecordWebhookDelivery(ctx context.Context, p RecordWebhookDeliveryParams) (domainsystem.WebhookDelivery, error)
 	GetWebhookDelivery(ctx context.Context, deliveryID uint64) (domainsystem.WebhookDelivery, error)
 	ListWebhookDeliveries(ctx context.Context, filter ListWebhookDeliveriesFilter) ([]domainsystem.WebhookDelivery, error)
-	ClaimDueWebhookDeliveries(ctx context.Context, now time.Time, limit uint32, staleAfter time.Duration) ([]domainsystem.WebhookDelivery, error)
-	FinalizeWebhookDeliveryRetry(ctx context.Context, deliveryID uint64) error
 }

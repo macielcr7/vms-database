@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	domainsystem "github.com/macielcr7/vms-database/internal/domain/entity/system"
 	portssystem "github.com/macielcr7/vms-database/internal/domain/repository/system"
@@ -12,7 +13,8 @@ import (
 const maxSnapshotBatchSize = 500
 
 type UpsertSnapshotsInput struct {
-	Items []domainsystem.DeviceHealthSnapshot
+	Items   []domainsystem.DeviceHealthSnapshot
+	Compact bool
 }
 
 type UpsertSnapshotsUseCase struct {
@@ -39,6 +41,16 @@ func (uc UpsertSnapshotsUseCase) Execute(ctx context.Context, in UpsertSnapshots
 		items = append(items, normalized)
 	}
 
+	if in.Compact {
+		bulk, ok := uc.Repo.(portssystem.SystemDeviceHealthSnapshotBulkRepository)
+		if !ok {
+			return nil, fmt.Errorf("compact snapshot writes are not supported")
+		}
+		if err := bulk.UpsertDeviceHealthSnapshotsCompact(ctx, items); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
 	return uc.Repo.UpsertDeviceHealthSnapshots(ctx, items)
 }
 
@@ -54,6 +66,9 @@ func normalizeDeviceHealthSnapshot(item domainsystem.DeviceHealthSnapshot) (doma
 
 	if item.ResourceType != "dvr" && item.ResourceType != "camera" {
 		return domainsystem.DeviceHealthSnapshot{}, fmt.Errorf("%w: resource_type is invalid", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(item.Name) > 150 || exceedsOptionalSnapshotLength(item.Manufacturer, 100) || exceedsOptionalSnapshotLength(item.Model, 100) || exceedsOptionalSnapshotLength(item.SerialNumber, 100) || exceedsOptionalSnapshotLength(item.FirmwareVersion, 100) {
+		return domainsystem.DeviceHealthSnapshot{}, fmt.Errorf("%w: snapshot field exceeds database length", ErrInvalidInput)
 	}
 	if item.ResourceID == 0 {
 		return domainsystem.DeviceHealthSnapshot{}, fmt.Errorf("%w: resource_id is required", ErrInvalidInput)
@@ -87,4 +102,8 @@ func trimOptionalString(value *string) *string {
 		return nil
 	}
 	return &trimmed
+}
+
+func exceedsOptionalSnapshotLength(value *string, max int) bool {
+	return value != nil && utf8.RuneCountInString(*value) > max
 }
