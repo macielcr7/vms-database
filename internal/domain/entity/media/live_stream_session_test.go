@@ -52,11 +52,10 @@ func TestNewLiveStreamSessionCreate_FieldErrors(t *testing.T) {
 
 func TestNewLiveStreamSessionRenew_Normalize(t *testing.T) {
 	streamID := "  stream-a  "
-	expiresAt := time.Date(2026, 3, 9, 11, 0, 0, 0, time.FixedZone("BRT", -3*60*60))
 
 	p, err := NewLiveStreamSessionRenew(LiveStreamSessionRenewParams{
-		StreamID:  &streamID,
-		ExpiresAt: expiresAt,
+		StreamID:   &streamID,
+		TTLSeconds: 90,
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -64,8 +63,5 @@ func TestNewLiveStreamSessionRenew_Normalize(t *testing.T) {
 
 	if p.StreamID == nil || *p.StreamID != "stream-a" {
 		t.Fatalf("stream_id=%v want %q", p.StreamID, "stream-a")
-	}
-	if !p.ExpiresAt.Equal(expiresAt.UTC()) {
-		t.Fatalf("expires_at=%v want %v", p.ExpiresAt, expiresAt.UTC())
 	}
 }

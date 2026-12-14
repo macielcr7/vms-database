@@ -30,6 +30,22 @@ const (
 	WebhookDeliveryStatusFailed  WebhookDeliveryStatus = "failed"
 )
 
+const (
+	WebhookAlertOpened       = "system_alert.opened"
+	WebhookAlertEscalated    = "system_alert.escalated"
+	WebhookAlertAcknowledged = "system_alert.acknowledged"
+	WebhookAlertResolved     = "system_alert.resolved"
+)
+
+func IsAlertWebhookEvent(event string) bool {
+	switch event {
+	case WebhookAlertOpened, WebhookAlertEscalated, WebhookAlertAcknowledged, WebhookAlertResolved:
+		return true
+	default:
+		return false
+	}
+}
+
 type WebhookEndpoint struct {
 	ID                      uint64
 	Name                    string

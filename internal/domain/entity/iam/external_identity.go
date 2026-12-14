@@ -23,7 +23,6 @@ type ExternalIdentity struct {
 }
 
 func (e *ExternalIdentity) Normalize() {
-	e.ExternalSubject = strings.TrimSpace(e.ExternalSubject)
 	e.ExternalEmail = strings.TrimSpace(e.ExternalEmail)
 	e.ExternalName = strings.TrimSpace(e.ExternalName)
 }

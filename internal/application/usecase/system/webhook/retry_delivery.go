@@ -55,10 +55,8 @@ func (uc RetryDeliveryUseCase) Execute(ctx context.Context, deliveryID uint64) (
 	if err != nil {
 		return domainsystem.WebhookDelivery{}, err
 	}
-	switch delivery.WebhookEvent {
-	case "system_alert.opened", "system_alert.acknowledged", "system_alert.resolved":
-		return uc.Tester.SendManagedAlertEvent(ctx, *delivery.EndpointID, delivery.WebhookEvent, alert)
-	default:
+	if !domainsystem.IsAlertWebhookEvent(delivery.WebhookEvent) {
 		return domainsystem.WebhookDelivery{}, fmt.Errorf("%w: webhook_event is not retryable", ErrInvalidInput)
 	}
+	return uc.Tester.SendManagedAlertEvent(ctx, *delivery.EndpointID, delivery.WebhookEvent, alert)
 }

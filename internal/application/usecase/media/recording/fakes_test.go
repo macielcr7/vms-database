@@ -23,6 +23,12 @@ func (fakeRecordingRepo) List(context.Context, portsmedia.RecordingListFilter, p
 func (fakeRecordingRepo) Update(ctx context.Context, recordingID uint64, patch portsmedia.RecordingUpdatePatch) (bool, error) {
 	return true, nil
 }
+func (fakeRecordingRepo) ReserveContinuation(context.Context, uint64, uint32) (portsmedia.RecordingContinuation, error) {
+	return portsmedia.RecordingContinuation{}, nil
+}
+func (fakeRecordingRepo) UpdateContinuation(context.Context, uint64, portsmedia.RecordingContinuationUpdate) (portsmedia.RecordingContinuationResult, error) {
+	return portsmedia.RecordingContinuationResult{}, nil
+}
 func (fakeRecordingRepo) ListPendingConversion(context.Context, []string, uint32) ([]domainmedia.Recording, error) {
 	return nil, nil
 }

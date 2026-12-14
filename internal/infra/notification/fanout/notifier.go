@@ -32,3 +32,14 @@ func (n *Notifier) NotifyAlertOpened(ctx context.Context, alert domainsystem.Ale
 		item.NotifyAlertOpened(ctx, alert)
 	}
 }
+
+func (n *Notifier) NotifyAlertEscalated(ctx context.Context, alert domainsystem.Alert) {
+	if n == nil {
+		return
+	}
+	for _, item := range n.items {
+		if target, ok := item.(portnotification.EscalatedAlertNotifier); ok {
+			target.NotifyAlertEscalated(ctx, alert)
+		}
+	}
+}

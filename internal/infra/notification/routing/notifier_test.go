@@ -9,11 +9,52 @@ import (
 )
 
 type notifierSpy struct {
-	count int
+	count       int
+	escalations int
 }
 
 func (n *notifierSpy) NotifyAlertOpened(context.Context, domainsystem.Alert) {
 	n.count++
+}
+
+func (n *notifierSpy) NotifyAlertEscalated(context.Context, domainsystem.Alert) {
+	n.escalations++
+}
+
+type maintenanceCalendar []CalendarWindow
+
+func (c maintenanceCalendar) CalendarWindows(context.Context, string) []CalendarWindow {
+	return c
+}
+
+func TestEscalationHonorsRoutingAndAcknowledgment(t *testing.T) {
+	now := time.Now().UTC()
+	calendar := maintenanceCalendar{{Start: now.Add(-time.Hour), End: now.Add(time.Hour)}}
+	for _, tc := range []struct {
+		name         string
+		policy       Policy
+		acknowledged bool
+		want         int
+	}{
+		{"high-only webhook", Policy{Channel: "webhook", MinSeverity: domainsystem.AlertSeverityHigh}, false, 1},
+		{"acknowledged webhook", Policy{Channel: "webhook"}, true, 1},
+		{"critical-only webhook", Policy{Channel: "webhook", MinSeverity: domainsystem.AlertSeverityCritical}, false, 0},
+		{"no acknowledged page", Policy{Channel: "pagerduty"}, true, 0},
+		{"no acknowledged slack", Policy{Channel: "slack"}, true, 0},
+		{"no acknowledged email", Policy{Channel: "email"}, true, 0},
+		{"no dynamic maintenance bypass", Policy{Channel: "slack", DynamicCalendarProvider: calendar}, false, 0},
+		{"explicit bypass", Policy{Channel: "email", DynamicCalendarProvider: calendar, MaintenanceBypassSeverity: domainsystem.AlertSeverityHigh}, false, 1},
+		{"type override", Policy{Channel: "slack", TypeMinSeverity: map[string]domainsystem.AlertSeverity{domainsystem.VideoDegraded: domainsystem.AlertSeverityCritical}}, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &notifierSpy{}
+			n := newWithNow(inner, tc.policy, func() time.Time { return now })
+			n.NotifyAlertEscalated(t.Context(), domainsystem.Alert{ID: 51, AlertType: domainsystem.VideoDegraded, Severity: domainsystem.AlertSeverityHigh, Acknowledged: tc.acknowledged})
+			if inner.count != 0 || inner.escalations != tc.want {
+				t.Fatalf("opened=%d escalated=%d want=%d", inner.count, inner.escalations, tc.want)
+			}
+		})
+	}
 }
 
 type stateRepoSpy struct {

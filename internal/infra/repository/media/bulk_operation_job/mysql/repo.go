@@ -18,6 +18,24 @@ type Repository struct {
 	db *mysqldb.DB
 }
 
+type jobQueries interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*mysqldb.Rows, error)
+	QueryRowContext(context.Context, string, ...any) mysqldb.RowScanner
+}
+
+const jobSummarySelect = `
+SELECT
+  id, operation_kind, scope_kind, scope_id, created_by_user_id, status, status_message,
+  COALESCE(CAST(request_payload_json AS CHAR), ''), total_items, processed_items,
+  succeeded_items, failed_items, started_at, completed_at, created_at, updated_at
+FROM bulk_operation_jobs`
+
+const jobSummaryByID = jobSummarySelect + " WHERE id = ?"
+
+// Leave room in the gRPC response for metadata and protobuf overhead on up to 100 jobs.
+const maxSummaryPagePayloadBytes = 3 * 1024 * 1024
+
 func New(db *mysqldb.DB) *Repository {
 	if db == nil {
 		return &Repository{}
@@ -30,11 +48,7 @@ func (r *Repository) Create(ctx context.Context, p portsmedia.BulkOperationJobCr
 	if err != nil {
 		return domainmedia.BulkOperationJob{}, err
 	}
-	defer func() {
-		if tx != nil {
-			_ = tx.Rollback()
-		}
-	}()
+	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO bulk_operation_jobs (
@@ -68,7 +82,7 @@ INSERT INTO bulk_operation_job_items (
   job_id, resource_kind, resource_id, status, result_message
 ) VALUES `)
 
-		args := make([]any, 0, len(p.Items)*5)
+		args := make([]any, 0, len(p.Items)*3)
 		for idx, item := range p.Items {
 			if idx > 0 {
 				builder.WriteString(",")
@@ -84,35 +98,74 @@ INSERT INTO bulk_operation_job_items (
 		}
 	}
 
+	job, err := getBulkOperationJob(ctx, tx, uint64(jobID), p.InlineBudget)
+	if err != nil {
+		return domainmedia.BulkOperationJob{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return domainmedia.BulkOperationJob{}, err
 	}
-	tx = nil
-
-	return r.Get(ctx, uint64(jobID))
+	return job, nil
 }
 
-func (r *Repository) Get(ctx context.Context, id uint64) (domainmedia.BulkOperationJob, error) {
-	row := r.db.QueryRowContext(ctx, `
-SELECT
-  id, operation_kind, scope_kind, scope_id, created_by_user_id, status, status_message,
-  COALESCE(CAST(request_payload_json AS CHAR), ''), total_items, processed_items,
-  succeeded_items, failed_items, started_at, completed_at, created_at, updated_at
-FROM bulk_operation_jobs
-WHERE id = ?
-`, id)
+func (r *Repository) Get(ctx context.Context, id uint64, inlineBudget *portsmedia.BulkOperationJobInlineBudget) (domainmedia.BulkOperationJob, error) {
+	if inlineBudget == nil {
+		return getBulkOperationJob(ctx, r.db, id, nil)
+	}
+	return r.withJobSnapshot(ctx, true, func(tx *mysqldb.Tx) (domainmedia.BulkOperationJob, error) {
+		return getBulkOperationJob(ctx, tx, id, inlineBudget)
+	})
+}
 
-	job, err := scanBulkOperationJob(row)
+func (r *Repository) withJobSnapshot(ctx context.Context, readOnly bool, operation func(*mysqldb.Tx) (domainmedia.BulkOperationJob, error)) (domainmedia.BulkOperationJob, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: readOnly})
 	if err != nil {
 		return domainmedia.BulkOperationJob{}, err
 	}
+	defer func() { _ = tx.Rollback() }()
 
-	items, err := r.listItems(ctx, job.ID)
+	job, err := operation(tx)
 	if err != nil {
 		return domainmedia.BulkOperationJob{}, err
 	}
-	job.Items = items
+	if err := tx.Commit(); err != nil {
+		return domainmedia.BulkOperationJob{}, err
+	}
 	return job, nil
+}
+
+func getBulkOperationJob(ctx context.Context, db jobQueries, id uint64, inlineBudget *portsmedia.BulkOperationJobInlineBudget) (domainmedia.BulkOperationJob, error) {
+	job, err := scanBulkOperationJob(db.QueryRowContext(ctx, jobSummaryByID, id))
+	if err != nil || inlineBudget == nil {
+		return job, err
+	}
+
+	remaining := inlineBudget.MaxBytes - inlineBudget.SummaryBytes(job)
+	if remaining < 0 {
+		return domainmedia.BulkOperationJob{}, portsmedia.ErrBulkOperationJobInlineTooLarge
+	}
+	var afterID uint64
+	for {
+		items, err := listBulkOperationJobItems(ctx, db, id, afterID, portsmedia.MaxBulkOperationJobItemPage+1)
+		if err != nil {
+			return domainmedia.BulkOperationJob{}, err
+		}
+		hasMore := len(items) > portsmedia.MaxBulkOperationJobItemPage
+		if hasMore {
+			items = items[:portsmedia.MaxBulkOperationJobItemPage]
+		}
+		for _, item := range items {
+			remaining -= inlineBudget.ItemBytes(item)
+			if remaining < 0 || len(job.Items) == portsmedia.MaxBulkOperationJobItems {
+				return domainmedia.BulkOperationJob{}, portsmedia.ErrBulkOperationJobInlineTooLarge
+			}
+			job.Items = append(job.Items, item)
+		}
+		if !hasMore {
+			return job, nil
+		}
+		afterID = items[len(items)-1].ID
+	}
 }
 
 func (r *Repository) List(ctx context.Context, filter portsmedia.BulkOperationJobListFilter, p portscommon.Pagination) ([]domainmedia.BulkOperationJob, uint64, error) {
@@ -128,12 +181,7 @@ func (r *Repository) List(ctx context.Context, filter portsmedia.BulkOperationJo
 		return nil, 0, err
 	}
 
-	query := `
-SELECT
-  id, operation_kind, scope_kind, scope_id, created_by_user_id, status, status_message,
-  COALESCE(CAST(request_payload_json AS CHAR), ''), total_items, processed_items,
-  succeeded_items, failed_items, started_at, completed_at, created_at, updated_at
-FROM bulk_operation_jobs` + whereSQL + `
+	query := jobSummarySelect + whereSQL + `
 ORDER BY ` + buildBulkOperationJobOrder(p.Sort, p.Order) + `
 LIMIT ? OFFSET ?`
 
@@ -145,10 +193,15 @@ LIMIT ? OFFSET ?`
 	defer rows.Close()
 
 	items := make([]domainmedia.BulkOperationJob, 0)
+	payloadBytes := 0
 	for rows.Next() {
 		item, scanErr := scanBulkOperationJob(rows)
 		if scanErr != nil {
 			return nil, 0, scanErr
+		}
+		payloadBytes += len(item.RequestPayload)
+		if payloadBytes > maxSummaryPagePayloadBytes {
+			return nil, 0, portsmedia.ErrBulkOperationJobPageTooLarge
 		}
 		items = append(items, item)
 	}
@@ -159,6 +212,15 @@ LIMIT ? OFFSET ?`
 }
 
 func (r *Repository) Update(ctx context.Context, id uint64, p portsmedia.BulkOperationJobUpdateParams) (domainmedia.BulkOperationJob, error) {
+	if p.InlineBudget == nil {
+		return updateBulkOperationJob(ctx, r.db, id, p)
+	}
+	return r.withJobSnapshot(ctx, false, func(tx *mysqldb.Tx) (domainmedia.BulkOperationJob, error) {
+		return updateBulkOperationJob(ctx, tx, id, p)
+	})
+}
+
+func updateBulkOperationJob(ctx context.Context, db jobQueries, id uint64, p portsmedia.BulkOperationJobUpdateParams) (domainmedia.BulkOperationJob, error) {
 	setClauses := make([]string, 0, 8)
 	args := make([]any, 0, 9)
 
@@ -196,14 +258,14 @@ func (r *Repository) Update(ctx context.Context, id uint64, p portsmedia.BulkOpe
 	}
 
 	if len(setClauses) == 0 {
-		return r.Get(ctx, id)
+		return getBulkOperationJob(ctx, db, id, p.InlineBudget)
 	}
 
 	args = append(args, id)
-	res, err := r.db.ExecContext(ctx, `
+	res, err := db.ExecContext(ctx, `
 UPDATE bulk_operation_jobs
 SET `+strings.Join(setClauses, ", ")+`
-WHERE id = ?
+WHERE id = ? AND transactional_progress = FALSE
 `, args...)
 	if err != nil {
 		return domainmedia.BulkOperationJob{}, err
@@ -214,16 +276,18 @@ WHERE id = ?
 		return domainmedia.BulkOperationJob{}, err
 	}
 	if affected == 0 {
-		return domainmedia.BulkOperationJob{}, portscommon.ErrNotFound
+		return domainmedia.BulkOperationJob{}, legacyProgressUpdateError(ctx, db, id)
 	}
-	return r.Get(ctx, id)
+	return getBulkOperationJob(ctx, db, id, p.InlineBudget)
 }
 
 func (r *Repository) UpdateItem(ctx context.Context, jobID uint64, resourceKind string, resourceID uint64, p portsmedia.BulkOperationJobItemUpdateParams) (domainmedia.BulkOperationJobItem, error) {
+	// Lock the job before the item, in the same order as RecordProgress.
 	res, err := r.db.ExecContext(ctx, `
-UPDATE bulk_operation_job_items
-SET status = ?, result_message = ?, processed_at = ?, updated_at = CURRENT_TIMESTAMP
-WHERE job_id = ? AND resource_kind = ? AND resource_id = ?
+UPDATE bulk_operation_jobs AS job
+STRAIGHT_JOIN bulk_operation_job_items AS item ON item.job_id = job.id
+SET item.status = ?, item.result_message = ?, item.processed_at = ?, item.updated_at = CURRENT_TIMESTAMP
+WHERE job.id = ? AND item.resource_kind = ? AND item.resource_id = ? AND job.transactional_progress = FALSE
 `,
 		p.Status,
 		p.ResultMessage,
@@ -241,7 +305,7 @@ WHERE job_id = ? AND resource_kind = ? AND resource_id = ?
 		return domainmedia.BulkOperationJobItem{}, err
 	}
 	if affected == 0 {
-		return domainmedia.BulkOperationJobItem{}, portscommon.ErrNotFound
+		return domainmedia.BulkOperationJobItem{}, legacyProgressUpdateError(ctx, r.db, jobID)
 	}
 
 	row := r.db.QueryRowContext(ctx, `
@@ -253,14 +317,47 @@ WHERE job_id = ? AND resource_kind = ? AND resource_id = ?
 	return scanBulkOperationJobItem(row)
 }
 
-func (r *Repository) listItems(ctx context.Context, jobID uint64) ([]domainmedia.BulkOperationJobItem, error) {
-	rows, err := r.db.QueryContext(ctx, `
+func legacyProgressUpdateError(ctx context.Context, db jobQueries, jobID uint64) error {
+	var transactionalProgress bool
+	err := db.QueryRowContext(ctx, "SELECT transactional_progress FROM bulk_operation_jobs WHERE id = ?", jobID).Scan(&transactionalProgress)
+	if errors.Is(err, sql.ErrNoRows) {
+		return portscommon.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if transactionalProgress {
+		return fmt.Errorf("%w: job uses transactional progress", portsmedia.ErrBulkOperationJobProgressConflict)
+	}
+	return portscommon.ErrNotFound
+}
+
+func (r *Repository) ListItems(ctx context.Context, jobID, afterItemID uint64, limit uint32) ([]domainmedia.BulkOperationJobItem, error) {
+	items, err := listBulkOperationJobItems(ctx, r.db, jobID, afterItemID, min(limit, portsmedia.MaxBulkOperationJobItemPage+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		var exists bool
+		if err := r.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM bulk_operation_jobs WHERE id = ?)", jobID).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, portscommon.ErrNotFound
+		}
+	}
+	return items, nil
+}
+
+func listBulkOperationJobItems(ctx context.Context, db jobQueries, jobID, afterItemID uint64, limit uint32) ([]domainmedia.BulkOperationJobItem, error) {
+	rows, err := db.QueryContext(ctx, `
 SELECT
   id, job_id, resource_kind, resource_id, status, result_message, processed_at, created_at, updated_at
 FROM bulk_operation_job_items
-WHERE job_id = ?
+WHERE job_id = ? AND id > ?
 ORDER BY id ASC
-`, jobID)
+LIMIT ?
+`, jobID, afterItemID, limit)
 	if err != nil {
 		return nil, err
 	}

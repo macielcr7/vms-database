@@ -148,6 +148,40 @@ func TestNotifier_DeliversTriggerPayload(t *testing.T) {
 	}
 }
 
+func TestEscalationKeepsPagerDutyIncidentAndBypassesMediumCooldown(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var event payload
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+		}
+		if event.DedupKey != "system-alert:7" || event.EventAction != "trigger" || event.Payload == nil ||
+			event.Payload.Severity != "error" || !strings.Contains(event.Payload.Summary, "Aumento de gravidade do alerta #7") {
+			t.Errorf("unexpected escalation: %+v", event)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	store := &stateRepoSpy{found: true, state: domainsystem.AlertNotificationState{
+		AlertID: 7, Channel: "pagerduty", NotificationCount: 1,
+		LastNotifiedSeverity: domainsystem.AlertSeverityMedium, LastNotifiedAt: time.Now(),
+	}}
+	n, err := New(Config{
+		Enabled: true, EventsAPIURL: server.URL, RoutingKey: "incoming", StateStore: store, ReNotifyWindow: time.Hour,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.NotifyAlertEscalated(t.Context(), domainsystem.Alert{ID: 7, AlertType: domainsystem.VideoDegraded, Severity: domainsystem.AlertSeverityHigh})
+	if err := n.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 || store.state.NotificationCount != 2 || store.state.LastNotifiedSeverity != domainsystem.AlertSeverityHigh {
+		t.Fatalf("requests=%d state=%+v", requests.Load(), store.state)
+	}
+}
+
 func TestNotifier_DeliversResolveOnlyWhenPreviouslyDelivered(t *testing.T) {
 	var (
 		mu      sync.Mutex

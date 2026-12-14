@@ -12,6 +12,7 @@ import (
 	usecasedevicehealth "github.com/macielcr7/vms-database/internal/application/usecase/system/device_health"
 	usecaseevent "github.com/macielcr7/vms-database/internal/application/usecase/system/event"
 	usecaseexternalevent "github.com/macielcr7/vms-database/internal/application/usecase/system/external_event"
+	usecasestorageincident "github.com/macielcr7/vms-database/internal/application/usecase/system/storage_incident"
 	usecasewebhook "github.com/macielcr7/vms-database/internal/application/usecase/system/webhook"
 	domainsystem "github.com/macielcr7/vms-database/internal/domain/entity/system"
 	portscommon "github.com/macielcr7/vms-database/internal/domain/repository/common"
@@ -46,6 +47,7 @@ type SystemHandler struct {
 	systempb.UnimplementedVmsDatabaseSystemServiceServer
 	ucGetValue                    GetValueExecutor
 	ucSetValue                    SetValueExecutor
+	ucCoverage                    usecasealert.RecordingCoverageUseCase
 	ucUpsertAlert                 UpsertAlertExecutor
 	ucListAlerts                  ListAlertsExecutor
 	ucCountAlerts                 CountAlertsExecutor
@@ -58,6 +60,10 @@ type SystemHandler struct {
 	ucResolveEvent                ResolveEventExecutor
 	ucListDeviceHealth            ListDeviceHealthEventsExecutor
 	ucGetDeviceHealthSnapshots    GetDeviceHealthSnapshotsExecutor
+	ucListFleetInventory          usecasedevicehealth.ListFleetInventoryUseCase
+	ucReportConnectivity          usecasedevicehealth.ReportConnectivityUseCase
+	ucReportStorage               usecasedevicehealth.ReportStorageUseCase
+	ucStorageIncidents            usecasestorageincident.UseCase
 	ucUpsertDeviceHealthSnapshots UpsertDeviceHealthSnapshotsExecutor
 	ucListWebhooks                ListWebhookEndpointsExecutor
 	ucCreateWebhook               CreateWebhookEndpointExecutor
@@ -120,7 +126,7 @@ type ResolveEventExecutor interface {
 }
 
 type ListDeviceHealthEventsExecutor interface {
-	Execute(ctx context.Context, in usecasedevicehealth.ListInput) ([]domainsystem.DeviceHealthEvent, error)
+	Execute(ctx context.Context, in usecasedevicehealth.ListInput) (usecasedevicehealth.ListOutput, error)
 }
 
 type GetDeviceHealthSnapshotsExecutor interface {
@@ -201,6 +207,7 @@ func NewSystemHandler(configRepo portssystem.SystemConfigRepository, alertRepo p
 		engineRebalanceLastCompletedByKey:          {},
 	}
 
+	escalatedNotifier, _ := openedNotifier.(portnotification.EscalatedAlertNotifier)
 	var deviceHealthRepo portssystem.SystemDeviceHealthEventRepository
 	if alertRepo != nil {
 		if typed, ok := alertRepo.(portssystem.SystemDeviceHealthEventRepository); ok {
@@ -213,6 +220,11 @@ func NewSystemHandler(configRepo portssystem.SystemConfigRepository, alertRepo p
 			deviceHealthSnapshotRepo = typed
 		}
 	}
+	coverageRepo, _ := alertRepo.(portssystem.RecordingCoverageRepository)
+	connectivityRepo, _ := alertRepo.(portssystem.DeviceConnectivityRepository)
+	storageRepo, _ := alertRepo.(portssystem.DeviceStorageRepository)
+	storageIncidentRepo, _ := alertRepo.(portssystem.StorageIncidentRepository)
+	inventoryRepo, _ := alertRepo.(portssystem.FleetInventoryRepository)
 	var externalEventRepo portssystem.SystemExternalEventRepository
 	if alertRepo != nil {
 		if typed, ok := alertRepo.(portssystem.SystemExternalEventRepository); ok {
@@ -229,6 +241,7 @@ func NewSystemHandler(configRepo portssystem.SystemConfigRepository, alertRepo p
 	return &SystemHandler{
 		ucGetValue:                    usecaseconfig.GetValueUseCase{Repo: configRepo},
 		ucSetValue:                    usecaseconfig.SetValueUseCase{Repo: configRepo},
+		ucCoverage:                    usecasealert.RecordingCoverageUseCase{Repo: coverageRepo, OpenedNotifier: openedNotifier, ResolvedNotifier: resolvedNotifier},
 		ucUpsertAlert:                 usecasealert.UpsertUseCase{Repo: alertRepo, OpenedNotifier: openedNotifier, RepeatNotifier: repeatNotifier},
 		ucListAlerts:                  usecasealert.ListUseCase{Repo: alertRepo},
 		ucCountAlerts:                 usecasealert.CountUseCase{Repo: alertRepo},
@@ -241,6 +254,10 @@ func NewSystemHandler(configRepo portssystem.SystemConfigRepository, alertRepo p
 		ucResolveEvent:                usecaseevent.ResolveUseCase{Repo: eventRepo},
 		ucListDeviceHealth:            usecasedevicehealth.ListUseCase{Repo: deviceHealthRepo},
 		ucGetDeviceHealthSnapshots:    usecasedevicehealth.GetSnapshotsUseCase{Repo: deviceHealthSnapshotRepo},
+		ucListFleetInventory:          usecasedevicehealth.ListFleetInventoryUseCase{Repo: inventoryRepo},
+		ucReportConnectivity:          usecasedevicehealth.ReportConnectivityUseCase{Repo: connectivityRepo, OpenedNotifier: openedNotifier, EscalatedNotifier: escalatedNotifier, ResolvedNotifier: resolvedNotifier},
+		ucReportStorage:               usecasedevicehealth.ReportStorageUseCase{Repo: storageRepo, OpenedNotifier: openedNotifier, ResolvedNotifier: resolvedNotifier},
+		ucStorageIncidents:            usecasestorageincident.UseCase{Repo: storageIncidentRepo},
 		ucUpsertDeviceHealthSnapshots: usecasedevicehealth.UpsertSnapshotsUseCase{Repo: deviceHealthSnapshotRepo},
 		ucListWebhooks:                usecasewebhook.ListEndpointsUseCase{Repo: webhookRepo},
 		ucCreateWebhook:               usecasewebhook.CreateEndpointUseCase{Repo: webhookRepo},
@@ -450,15 +467,16 @@ func (h *SystemHandler) ListSystemDeviceHealthEvents(ctx context.Context, req *s
 	}
 
 	out, err := h.ucListDeviceHealth.Execute(ctx, usecasedevicehealth.ListInput{
-		ResourceType: req.GetResourceType(),
-		ResourceID:   req.GetResourceId(),
-		Severity:     severityPtrFromProto(req.Severity),
-		State:        deviceHealthStatePtr(req.State),
-		EventType:    deviceHealthEventTypePtr(req.EventType),
-		StartAt:      startAt,
-		EndAt:        endAt,
-		Limit:        req.GetLimit(),
-		Offset:       req.GetOffset(),
+		IncludeAvailability: req.GetIncludeAvailability(),
+		ResourceType:        req.GetResourceType(),
+		ResourceID:          req.GetResourceId(),
+		Severity:            severityPtrFromProto(req.Severity),
+		State:               deviceHealthStatePtr(req.State),
+		EventType:           deviceHealthEventTypePtr(req.EventType),
+		StartAt:             startAt,
+		EndAt:               endAt,
+		Limit:               req.GetLimit(),
+		Offset:              req.GetOffset(),
 	})
 	if err != nil {
 		switch {
@@ -469,8 +487,8 @@ func (h *SystemHandler) ListSystemDeviceHealthEvents(ctx context.Context, req *s
 		}
 	}
 
-	resp := &systempb.ListSystemDeviceHealthEventsResponse{Items: make([]*systempb.SystemDeviceHealthEvent, 0, len(out))}
-	for _, item := range out {
+	resp := &systempb.ListSystemDeviceHealthEventsResponse{Items: make([]*systempb.SystemDeviceHealthEvent, 0, len(out.Items)), Availability: availabilityToProto(out.Availability)}
+	for _, item := range out.Items {
 		resp.Items = append(resp.Items, deviceHealthEventToProto(item))
 	}
 	return resp, nil

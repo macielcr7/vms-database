@@ -208,6 +208,18 @@ func TestMediaMaintenanceMySQL(t *testing.T) {
 		})
 	}
 
+	t.Run("retention while Convert checks a published MP4", func(t *testing.T) {
+		db.SetMaxOpenConns(1)
+		execSQL(t, ctx, db, "SET SESSION time_zone = '+00:00'")
+		execSQL(t, ctx, db, "SET SESSION timestamp = 1796990400")
+		t.Run("recording", func(t *testing.T) {
+			testRetentionReview(t, ctx, db, repo, portsmedia.MaintenanceRecording, "recordings", recordingmysql.New(wrappedDB).Delete)
+		})
+		t.Run("replay", func(t *testing.T) {
+			testRetentionReview(t, ctx, db, repo, portsmedia.MaintenanceReplay, "replay_sessions", replaymysql.New(wrappedDB).Delete)
+		})
+	})
+
 	t.Run("recording retention cutoffs", func(t *testing.T) {
 		// Use one session and a frozen clock to test expiry on the exact second.
 		db.SetMaxOpenConns(1)
@@ -586,6 +598,79 @@ func testCompletedCleanup(t *testing.T, ctx context.Context, db *sql.DB, repo *m
 	}
 	if generation, applied, err := repo.PrepareConversionReconcile(ctx, kind, page.Items[0].Observation, true); err != nil || !applied || generation != 9 {
 		t.Fatalf("retry cleanup: generation=%d applied=%v err=%v", generation, applied, err)
+	}
+}
+
+func testRetentionReview(t *testing.T, ctx context.Context, db *sql.DB, repo *maintenance.Repository,
+	kind portsmedia.MaintenanceKind, table string, legacyDelete func(context.Context, uint64) (bool, error),
+) {
+	t.Helper()
+	execSQL(t, ctx, db, "DELETE FROM "+table)
+	execSQL(t, ctx, db, "DELETE FROM system_alerts")
+	execSQL(t, ctx, db, "INSERT INTO "+table+` (
+		id, status, conversion_status, conversion_generation, file_path, mp4_file_path,
+		original_deleted, created_at
+	) VALUES
+		(1, 'completed', 'completed', 3, 'raw.dav', '.conversion/3/raw.mp4', 0, CURRENT_TIMESTAMP - INTERVAL 60 DAY),
+		(2, 'completed', 'completed', 0, 'old.dav', 'old.mp4', NULL, CURRENT_TIMESTAMP - INTERVAL 31 DAY)`)
+	repair := func(id uint64, class string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `INSERT INTO system_alerts
+			(resource_type, resource_id, alert_type, title, source)
+			VALUES (?, ?, ?, 'Converted media requires repair', 'vms-convert')`, string(kind), id, class); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reserve := func(observed portsmedia.RetentionCandidate, want uint64) {
+		t.Helper()
+		got, err := repo.ReserveRetention(ctx, kind, 0, observed)
+		if err != nil || got.Attempt != want {
+			t.Fatalf("reserve %+v: got %+v, err=%v, want attempt %d", observed, got, err, want)
+		}
+	}
+
+	// The MP4 is committed but Convert has not yet had a chance to alert.
+	generation := portsmedia.RetentionCandidate{MediaID: 1, ConversionStatus: "completed", ConversionGeneration: 3}
+	legacy := assertRetentionPages(t, ctx, repo, kind, 0, 1, 31*86400, []uint64{2})[2]
+	reserve(generation, 0)
+	execSQL(t, ctx, db, "UPDATE "+table+" SET original_deleted = NULL WHERE id = 1")
+	assertRetentionPages(t, ctx, repo, kind, 30, 1, 86400, []uint64{2})
+	if deleted, err := legacyDelete(ctx, 1); err != nil || deleted {
+		t.Fatalf("legacy delete bypassed pending verification: deleted=%v err=%v", deleted, err)
+	}
+
+	// An alert arriving after listing must also stop a stale claim, including
+	// a legacy MP4 with no generation. Neither case should inflate backlog.
+	repair(1, "STORAGE_WARNING")
+	repair(2, "MEDIA_MISSING")
+	reserve(legacy, 0)
+	if deleted, err := legacyDelete(ctx, 2); err != nil || deleted {
+		t.Fatalf("legacy delete bypassed repair: deleted=%v err=%v", deleted, err)
+	}
+	assertRetentionPages(t, ctx, repo, kind, 0, 1, 0, nil)
+	assertRetentionPages(t, ctx, repo, kind, 30, 1, 0, nil)
+	execSQL(t, ctx, db, "UPDATE system_alerts SET resolved = 1 WHERE resource_id = 1")
+	reserve(generation, 0) // Closing an alert alone does not confirm DAV cleanup.
+	execSQL(t, ctx, db, "UPDATE "+table+" SET original_deleted = 1 WHERE id = 1")
+	execSQL(t, ctx, db, `INSERT INTO system_alerts (resource_type, resource_id, alert_type, title, source)
+		SELECT IF(resource_type = 'recording', 'replay', 'recording'), resource_id, alert_type, title, source
+		FROM system_alerts WHERE resource_id = 1`)
+	assertRetentionPages(t, ctx, repo, kind, 30, 1, 30*86400, []uint64{1})
+	reserve(generation, 1)
+
+	// A previously reserved removal cannot resume while a repair is open.
+	repair(1, "STORAGE_WARNING")
+	if deleted, err := repo.FinishRetention(ctx, kind, 1, 1); err != nil || deleted {
+		t.Fatalf("owner finalized during repair: deleted=%v err=%v", deleted, err)
+	}
+	execSQL(t, ctx, db, "UPDATE "+table+" SET retention_lease_expires_at = CURRENT_TIMESTAMP - INTERVAL 1 SECOND WHERE id = 1")
+	generation.Attempt = 1
+	reserve(generation, 0)
+	assertRetentionPages(t, ctx, repo, kind, 30, 1, 0, nil)
+	execSQL(t, ctx, db, "UPDATE system_alerts SET resolved = 1 WHERE resource_id = 1")
+	reserve(generation, 2)
+	if deleted, err := repo.FinishRetention(ctx, kind, 1, 2); err != nil || !deleted {
+		t.Fatalf("repair resolved: deleted=%v err=%v", deleted, err)
 	}
 }
 

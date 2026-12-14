@@ -195,6 +195,14 @@ func New(cfg Config, observer metricsObserver) (*Notifier, error) {
 }
 
 func (n *Notifier) NotifyAlertOpened(_ context.Context, alert domainsystem.Alert) {
+	n.enqueueTrigger(alert)
+}
+
+func (n *Notifier) NotifyAlertEscalated(_ context.Context, alert domainsystem.Alert) {
+	n.enqueueTrigger(alerttemplate.Escalated(alert))
+}
+
+func (n *Notifier) enqueueTrigger(alert domainsystem.Alert) {
 	if n == nil {
 		return
 	}

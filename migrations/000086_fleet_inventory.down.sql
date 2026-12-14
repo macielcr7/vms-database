@@ -1,0 +1,1 @@
+DROP INDEX idx_system_alerts_resource_priority ON system_alerts;

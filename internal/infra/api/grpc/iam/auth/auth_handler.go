@@ -36,6 +36,7 @@ type AuthHandler struct {
 	ucLogoutSess        usecaseauth.LogoutUserSessionsUseCase
 	ucCreateAuditLog    usecaseauth.CreateUserActivityLogUseCase
 	ucListAuditLogs     usecaseauth.ListUserActivityLogsUseCase
+	ucListAuditLogPage  usecaseauth.ListUserActivityLogsPageUseCase
 	ucCountAuditLogs    usecaseauth.CountUserActivityLogsUseCase
 }
 
@@ -70,6 +71,7 @@ func NewAuthHandler(
 		ucLogoutSess:        usecaseauth.LogoutUserSessionsUseCase{Sessions: sessionsRepo},
 		ucCreateAuditLog:    usecaseauth.CreateUserActivityLogUseCase{Repo: activityLogRepo},
 		ucListAuditLogs:     usecaseauth.ListUserActivityLogsUseCase{Repo: activityLogRepo},
+		ucListAuditLogPage:  usecaseauth.ListUserActivityLogsPageUseCase{Repo: activityLogRepo},
 		ucCountAuditLogs:    countAuditLogs,
 	}
 }
@@ -156,6 +158,7 @@ func (h *AuthHandler) AuthenticateUser(ctx context.Context, req *authpb.Authenti
 		RoleId:              out.RoleID,
 		CondominiumId:       out.CondominiumID,
 		ForcePasswordChange: out.ForcePasswordChange,
+		AuthGeneration:      out.AuthGeneration,
 	}, nil
 }
 
@@ -239,22 +242,43 @@ func (h *AuthHandler) ClearLoginLockoutState(ctx context.Context, req *authpb.Cl
 }
 
 func (h *AuthHandler) CreateSession(ctx context.Context, req *authpb.CreateSessionRequest) (*authpb.CreateSessionResponse, error) {
+	id, err := h.createSession(ctx, req, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &authpb.CreateSessionResponse{SessionId: id}, nil
+}
+
+func (h *AuthHandler) CreateSessionForGeneration(ctx context.Context, req *authpb.CreateSessionForGenerationRequest) (*authpb.CreateSessionForGenerationResponse, error) {
+	generation := req.GetAuthGeneration()
+	if generation == 0 {
+		return nil, status.Error(codes.InvalidArgument, "auth_generation is required")
+	}
+	id, err := h.createSession(ctx, req.GetSession(), generation)
+	if err != nil {
+		return nil, err
+	}
+	return &authpb.CreateSessionForGenerationResponse{SessionId: id}, nil
+}
+
+func (h *AuthHandler) createSession(ctx context.Context, req *authpb.CreateSessionRequest, generation uint64) (uint64, error) {
 	if req == nil {
-		return nil, status.Error(codes.InvalidArgument, "request is required")
+		return 0, status.Error(codes.InvalidArgument, "request is required")
 	}
 	if req.UserId == 0 {
-		return nil, status.Error(codes.InvalidArgument, "user_id is required")
+		return 0, status.Error(codes.InvalidArgument, "user_id is required")
 	}
 	if strings.TrimSpace(req.RefreshTokenHash) == "" {
-		return nil, status.Error(codes.InvalidArgument, "refresh_token_hash is required")
+		return 0, status.Error(codes.InvalidArgument, "refresh_token_hash is required")
 	}
 	expiresAt := grpcshared.FromTimestamp(req.ExpiresAt)
 	if expiresAt.IsZero() {
-		return nil, status.Error(codes.InvalidArgument, "expires_at is required")
+		return 0, status.Error(codes.InvalidArgument, "expires_at is required")
 	}
 
 	id, err := h.ucCreateSess.Execute(ctx, usecaseauth.CreateSessionInput{
 		UserID:           req.UserId,
+		AuthGeneration:   generation,
 		RefreshTokenHash: req.RefreshTokenHash,
 		ExpiresAt:        expiresAt,
 		IPAddress:        req.IpAddress,
@@ -262,15 +286,18 @@ func (h *AuthHandler) CreateSession(ctx context.Context, req *authpb.CreateSessi
 	})
 	if err != nil {
 		if errors.Is(err, portscommon.ErrConflict) {
-			return nil, status.Error(codes.AlreadyExists, "refresh token already exists")
+			return 0, status.Error(codes.AlreadyExists, "refresh token already exists")
+		}
+		if errors.Is(err, portsiam.ErrSessionAuthorizationChanged) {
+			return 0, status.Error(codes.Unauthenticated, "user authorization changed")
 		}
 		if errors.Is(err, usecaseauth.ErrInvalidInput) {
-			return nil, grpcshared.InvalidArgument(err)
+			return 0, grpcshared.InvalidArgument(err)
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return 0, status.Error(codes.Internal, err.Error())
 	}
 
-	return &authpb.CreateSessionResponse{SessionId: id}, nil
+	return id, nil
 }
 
 func (h *AuthHandler) GetSessionByRefreshTokenHash(ctx context.Context, req *authpb.GetSessionByRefreshTokenHashRequest) (*authpb.GetSessionByRefreshTokenHashResponse, error) {
@@ -294,12 +321,13 @@ func (h *AuthHandler) GetSessionByRefreshTokenHash(ctx context.Context, req *aut
 	}
 
 	return &authpb.GetSessionByRefreshTokenHashResponse{
-		SessionId: sess.ID,
-		UserId:    sess.UserID,
-		RoleId:    sess.RoleID,
-		CondominiumId: sess.CondominiumID,
-		IsActive:  sess.IsActive,
-		ExpiresAt: grpcshared.ToTimestamp(sess.ExpiresAt),
+		ForcePasswordChange: &sess.ForcePasswordChange,
+		SessionId:           sess.ID,
+		UserId:              sess.UserID,
+		RoleId:              sess.RoleID,
+		CondominiumId:       sess.CondominiumID,
+		IsActive:            sess.IsActive,
+		ExpiresAt:           grpcshared.ToTimestamp(sess.ExpiresAt),
 	}, nil
 }
 
@@ -342,12 +370,13 @@ func (h *AuthHandler) GetSessionById(ctx context.Context, req *authpb.GetSession
 	}
 
 	return &authpb.GetSessionByIdResponse{
-		SessionId: sess.ID,
-		UserId:    sess.UserID,
-		RoleId:    sess.RoleID,
-		CondominiumId: sess.CondominiumID,
-		IsActive:  sess.IsActive,
-		ExpiresAt: grpcshared.ToTimestamp(sess.ExpiresAt),
+		ForcePasswordChange: &sess.ForcePasswordChange,
+		SessionId:           sess.ID,
+		UserId:              sess.UserID,
+		RoleId:              sess.RoleID,
+		CondominiumId:       sess.CondominiumID,
+		IsActive:            sess.IsActive,
+		ExpiresAt:           grpcshared.ToTimestamp(sess.ExpiresAt),
 	}, nil
 }
 
@@ -374,6 +403,9 @@ func (h *AuthHandler) RotateSessionRefreshToken(ctx context.Context, req *authpb
 	if err != nil {
 		if errors.Is(err, portscommon.ErrConflict) {
 			return nil, status.Error(codes.AlreadyExists, "refresh token already exists")
+		}
+		if errors.Is(err, portsiam.ErrSessionAuthorizationChanged) {
+			return nil, status.Error(codes.Unauthenticated, "user authorization changed")
 		}
 		if errors.Is(err, usecaseauth.ErrInvalidInput) {
 			return nil, grpcshared.InvalidArgument(err)
@@ -485,6 +517,41 @@ func (h *AuthHandler) ListUserActivityLogs(ctx context.Context, req *authpb.List
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
+	return &authpb.ListUserActivityLogsResponse{
+		Items: mapUserActivityLogs(items),
+		Total: total,
+	}, nil
+}
+
+// ListUserActivityLogsPage returns logs in descending creation time and ID order.
+func (h *AuthHandler) ListUserActivityLogsPage(ctx context.Context, req *authpb.ListUserActivityLogsPageRequest) (*authpb.ListUserActivityLogsPageResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	var before *portsiam.UserActivityLogCursor
+	if cursor := req.GetBefore(); cursor != nil {
+		if err := cursor.GetCreatedAt().CheckValid(); err != nil {
+			return nil, status.Error(codes.InvalidArgument, "valid cursor created_at is required")
+		}
+		before = &portsiam.UserActivityLogCursor{CreatedAt: grpcshared.FromTimestamp(cursor.GetCreatedAt()), LogID: cursor.GetLogId()}
+	}
+	items, next, err := h.ucListAuditLogPage.Execute(ctx, portsiam.UserActivityLogListFilter{
+		UserID: req.GetUserId(), Action: req.GetAction(),
+	}, before)
+	if err != nil {
+		if errors.Is(err, usecaseauth.ErrInvalidInput) {
+			return nil, grpcshared.InvalidArgument(err)
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	resp := &authpb.ListUserActivityLogsPageResponse{Items: mapUserActivityLogs(items)}
+	if next != nil {
+		resp.Next = &authpb.UserActivityLogCursor{CreatedAt: timestamppb.New(next.CreatedAt), LogId: next.LogID}
+	}
+	return resp, nil
+}
+
+func mapUserActivityLogs(items []portsiam.UserActivityLog) []*authpb.UserActivityLog {
 	out := make([]*authpb.UserActivityLog, 0, len(items))
 	for _, item := range items {
 		out = append(out, &authpb.UserActivityLog{
@@ -501,10 +568,7 @@ func (h *AuthHandler) ListUserActivityLogs(ctx context.Context, req *authpb.List
 		})
 	}
 
-	return &authpb.ListUserActivityLogsResponse{
-		Items: out,
-		Total: total,
-	}, nil
+	return out
 }
 
 func (h *AuthHandler) CountUserActivityLogs(ctx context.Context, req *authpb.CountUserActivityLogsRequest) (*authpb.CountUserActivityLogsResponse, error) {
@@ -512,9 +576,17 @@ func (h *AuthHandler) CountUserActivityLogs(ctx context.Context, req *authpb.Cou
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
 
+	var since time.Time
+	if ts := req.GetCreatedSince(); ts != nil {
+		if ts.CheckValid() != nil {
+			return nil, status.Error(codes.InvalidArgument, "invalid created_since")
+		}
+		since = ts.AsTime()
+	}
 	total, err := h.ucCountAuditLogs.Execute(ctx, usecaseauth.CountUserActivityLogsInput{
-		UserID: req.GetUserId(),
-		Action: req.GetAction(),
+		UserID:       req.GetUserId(),
+		Action:       req.GetAction(),
+		CreatedSince: since,
 	})
 	if err != nil {
 		if errors.Is(err, usecaseauth.ErrInvalidInput) {

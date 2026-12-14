@@ -13,12 +13,12 @@ import (
 	mysqldb "github.com/macielcr7/vms-database/internal/infra/database/mysql"
 )
 
-const selectEventByIDQuery = `
-SELECT
-  id, alert_id, event_type, severity, title, message, source, resource_type, resource_id,
-  state, acknowledged_by, acknowledged_at, resolved_at, created_at, updated_at
-FROM system_events
-WHERE id = ?
+// The event's alert ID is immutable. Lock only the alert before updating the
+// event, in the same order as the alert and recovery paths.
+const lockEventAlertQuery = `
+SELECT a.id
+FROM system_events e JOIN system_alerts a ON a.id = e.alert_id
+WHERE e.id = ? FOR UPDATE OF a
 `
 
 func (r *Repository) ListEventAcknowledgements(ctx context.Context, eventID uint64) ([]domainsystem.EventAcknowledgement, error) {
@@ -141,24 +141,27 @@ func (r *Repository) AcknowledgeEvent(ctx context.Context, eventID uint64, p por
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	item, err := scanEvent(tx.QueryRowContext(ctx, selectEventByIDQuery+" FOR UPDATE", eventID))
-	if err != nil {
-		return domainsystem.Event{}, false, err
+	var alertID uint64
+	if err := tx.QueryRowContext(ctx, lockEventAlertQuery, eventID).Scan(&alertID); err != nil {
+		return domainsystem.Event{}, false, mapScanError(err)
 	}
 
-	alert, updated, err := r.acknowledgeAlertTx(ctx, tx, item.AlertID, portssystem.AcknowledgeAlertParams{
+	alert, updated, err := r.acknowledgeAlertTx(ctx, tx, alertID, portssystem.AcknowledgeAlertParams{
 		AcknowledgedBy: p.AcknowledgedBy,
 		AcknowledgedAt: p.AcknowledgedAt,
 	})
 	if err != nil {
 		return domainsystem.Event{}, false, err
 	}
-	item, err = syncEventForAlertTx(ctx, tx, alert)
+	item, err := syncEventForAlertTx(ctx, tx, alert)
 	if err != nil {
 		return domainsystem.Event{}, false, err
 	}
 	if updated {
 		if err := appendSystemEventAcknowledgementTx(ctx, tx, item.ID, alert.ID, p.AcknowledgedBy, p.AcknowledgedAt); err != nil {
+			return domainsystem.Event{}, false, err
+		}
+		if err := appendDeviceHealthEventTx(ctx, tx, alert, domainsystem.DeviceHealthEventTypeAcknowledged); err != nil {
 			return domainsystem.Event{}, false, err
 		}
 	}
@@ -175,20 +178,25 @@ func (r *Repository) ResolveEvent(ctx context.Context, eventID uint64, p portssy
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	item, err := scanEvent(tx.QueryRowContext(ctx, selectEventByIDQuery+" FOR UPDATE", eventID))
-	if err != nil {
-		return domainsystem.Event{}, false, err
+	var alertID uint64
+	if err := tx.QueryRowContext(ctx, lockEventAlertQuery, eventID).Scan(&alertID); err != nil {
+		return domainsystem.Event{}, false, mapScanError(err)
 	}
 
-	alert, updated, err := r.resolveAlertTx(ctx, tx, item.AlertID, portssystem.ResolveAlertParams{
+	alert, updated, err := r.resolveAlertTx(ctx, tx, alertID, portssystem.ResolveAlertParams{
 		ResolvedAt: p.ResolvedAt,
 	})
 	if err != nil {
 		return domainsystem.Event{}, false, err
 	}
-	item, err = syncEventForAlertTx(ctx, tx, alert)
+	item, err := syncEventForAlertTx(ctx, tx, alert)
 	if err != nil {
 		return domainsystem.Event{}, false, err
+	}
+	if updated {
+		if err := appendDeviceHealthEventTx(ctx, tx, alert, domainsystem.DeviceHealthEventTypeResolved); err != nil {
+			return domainsystem.Event{}, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return domainsystem.Event{}, false, err

@@ -8,6 +8,8 @@ import (
 )
 
 type RecordingSchedule struct {
+	Runs          []RecordingScheduleRun
+	RunsTruncated bool
 	ID            uint64
 	DvrID         uint64
 	CameraID      uint64
@@ -24,6 +26,13 @@ type RecordingSchedule struct {
 	NextRunTime   time.Time
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+}
+
+type RecordingScheduleRun struct {
+	ScheduledStart time.Time
+	RecordingID    uint64
+	Outcome        string
+	OutcomeReason  string
 }
 
 type RecordingScheduleParams struct {

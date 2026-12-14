@@ -422,8 +422,13 @@ func (h *MediaHandler) ListExpiredLiveStreamSessions(ctx context.Context, req *m
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
 
+	condominiumID, err := grpcshared.ResolveCondominiumScope(req.GetContext(), 0)
+	if err != nil {
+		return nil, grpcshared.InvalidArgument(err)
+	}
 	items, err := h.ucListExpiredLive.Execute(ctx, usecaselivestreamsession.ListExpiredInput{
-		Limit: req.GetLimit(),
+		CondominiumID: condominiumID,
+		Limit:         req.GetLimit(),
 	})
 	if err != nil {
 		if errors.Is(err, usecaselivestreamsession.ErrInvalidInput) {
@@ -433,11 +438,7 @@ func (h *MediaHandler) ListExpiredLiveStreamSessions(ctx context.Context, req *m
 	}
 
 	out := make([]*mediapb.LiveStreamSession, 0, len(items))
-	scopedCondominiumID := grpcshared.ScopedCondominiumID(req.GetContext())
 	for _, item := range items {
-		if scopedCondominiumID != 0 && item.CondominiumID != scopedCondominiumID {
-			continue
-		}
 		out = append(out, mapMediaLiveStreamSession(item))
 	}
 

@@ -14,31 +14,32 @@ import (
 )
 
 type Repository struct {
-	db *mysqldb.DB
+	db      *mysqldb.DB
+	secrets SecretCipher
 }
 
-func New(db *mysqldb.DB) *Repository {
-	if db == nil {
-		return &Repository{}
-	}
-	return &Repository{db: db.WithRepository("iam_identity_provider")}
+func New(db *mysqldb.DB, secrets SecretCipher) *Repository {
+	return &Repository{db: db.WithRepository("iam_identity_provider"), secrets: secrets}
 }
+
+const providerSelect = `
+SELECT id, provider_key, name, provider_type, issuer_url, client_id, client_secret, client_secret_key_id, redirect_url, scopes,
+       allow_email_linking, allowed_email_domains, required_claims_json, sync_email, sync_full_name, sync_role,
+       department_claim_key, role_claim_key, default_role_id, role_mapping_json, status, metadata_only,
+       last_test_at, last_test_success, last_test_message, created_at, updated_at
+FROM identity_providers
+`
 
 func (r *Repository) GetByProviderKey(ctx context.Context, providerKey string) (domainiam.IdentityProvider, error) {
-	row := r.db.QueryRowContext(ctx, `
-SELECT id, provider_key, name, provider_type, issuer_url, client_id, client_secret, redirect_url, scopes, allow_email_linking, allowed_email_domains, required_claims_json, sync_email, sync_full_name, sync_role, department_claim_key, role_claim_key, default_role_id, role_mapping_json, status, created_at, updated_at
-FROM identity_providers
-WHERE provider_key = ?
-`, strings.TrimSpace(providerKey))
-	return scanIdentityProvider(row)
+	return r.getByProviderKey(ctx, r.db, providerKey)
+}
+
+func (r *Repository) getByProviderKey(ctx context.Context, db mysqldb.DBTX, providerKey string) (domainiam.IdentityProvider, error) {
+	return r.scanIdentityProvider(db.QueryRowContext(ctx, providerSelect+"WHERE provider_key = ?", providerKey), false)
 }
 
 func (r *Repository) List(ctx context.Context) ([]domainiam.IdentityProvider, error) {
-	rows, err := r.db.QueryContext(ctx, `
-SELECT id, provider_key, name, provider_type, issuer_url, client_id, client_secret, redirect_url, scopes, allow_email_linking, allowed_email_domains, required_claims_json, sync_email, sync_full_name, sync_role, department_claim_key, role_claim_key, default_role_id, role_mapping_json, status, created_at, updated_at
-FROM identity_providers
-ORDER BY name ASC, provider_key ASC
-`)
+	rows, err := r.db.QueryContext(ctx, providerSelect+"ORDER BY name ASC, provider_key ASC")
 	if err != nil {
 		return nil, err
 	}
@@ -46,230 +47,240 @@ ORDER BY name ASC, provider_key ASC
 
 	items := make([]domainiam.IdentityProvider, 0)
 	for rows.Next() {
-		item, err := scanIdentityProvider(rows)
+		item, err := r.scanIdentityProvider(rows, true)
 		if err != nil {
 			return nil, err
 		}
 		items = append(items, item)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return items, rows.Err()
 }
 
 func (r *Repository) Upsert(ctx context.Context, p portsiam.IdentityProviderUpsertParams) (domainiam.IdentityProvider, error) {
-	var clientSecret any
-	if p.ClientSecret != nil {
-		clientSecret = nullString(strings.TrimSpace(*p.ClientSecret))
-	} else {
-		clientSecret = nil
-	}
-	allowEmailLinking := true
-	if p.ApplyEmailLinkingPolicy {
-		allowEmailLinking = p.AllowEmailLinking
-	}
-	var allowedEmailDomains any
-	if p.ApplyAllowedEmailDomainPolicy {
-		allowedEmailDomains = nullString(joinScopes(p.AllowedEmailDomains))
-	} else {
-		allowedEmailDomains = sql.NullString{}
-	}
-	var requiredClaimsJSON any
-	if p.ApplyRequiredClaimsPolicy {
-		requiredClaimsJSON = nullString(marshalRequiredClaims(p.RequiredClaims))
-	} else {
-		requiredClaimsJSON = sql.NullString{}
-	}
-	syncEmail := false
-	syncFullName := false
-	syncRole := true
-	departmentClaimKey := sql.NullString{}
-	if p.ApplyProfileSyncPolicy {
-		syncEmail = p.SyncEmail
-		syncFullName = p.SyncFullName
-		syncRole = p.SyncRole
-		departmentClaimKey = nullString(strings.TrimSpace(p.DepartmentClaimKey))
-	}
-	var roleClaimKey any
-	var defaultRoleID any
-	var roleMappingsJSON any
-	if p.ApplyRoleMappingConfig {
-		roleClaimKey = nullString(strings.TrimSpace(p.RoleClaimKey))
-		if p.DefaultRoleID > 0 {
-			defaultRoleID = sql.NullInt64{Int64: int64(p.DefaultRoleID), Valid: true}
-		} else {
-			defaultRoleID = sql.NullInt64{}
+	var provider domainiam.IdentityProvider
+	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		var err error
+		switch {
+		case p.CreateOnly:
+			err = r.create(ctx, tx, p)
+		case p.UpdateOnly:
+			err = r.update(ctx, tx, p)
+		default:
+			err = registerMetadata(ctx, tx, p)
 		}
-		roleMappingsJSON = nullString(marshalRoleMappings(p.RoleMappings))
-	} else {
-		roleClaimKey = sql.NullString{}
-		defaultRoleID = sql.NullInt64{}
-		roleMappingsJSON = sql.NullString{}
+		if err != nil {
+			return err
+		}
+		provider, err = r.getByProviderKey(ctx, tx, p.ProviderKey)
+		if err != nil {
+			return err
+		}
+		if !p.CreateOnly && !p.UpdateOnly && (provider.IssuerURL != p.IssuerURL || provider.Status != domainiam.EntityStatusActive) {
+			return portscommon.ErrConflict
+		}
+		return nil
+	})
+	if err != nil {
+		return domainiam.IdentityProvider{}, err
 	}
+	return provider, nil
+}
 
-	res, err := r.db.ExecContext(ctx, `
+func registerMetadata(ctx context.Context, db mysqldb.DBTX, p portsiam.IdentityProviderUpsertParams) error {
+	_, err := db.ExecContext(ctx, `
+INSERT INTO identity_providers (provider_key, name, provider_type, issuer_url, status, metadata_only, allow_email_linking)
+VALUES (?, ?, ?, ?, 'active', TRUE, ?)
+ON DUPLICATE KEY UPDATE id = id
+`, p.ProviderKey, p.Name, p.Type, nullString(p.IssuerURL), !p.ApplyEmailLinkingPolicy || p.AllowEmailLinking)
+	return err
+}
+
+func (r *Repository) create(ctx context.Context, tx *mysqldb.Tx, p portsiam.IdentityProviderUpsertParams) error {
+	// A duplicate is classified before validating encryption configuration.
+	// The insert acquires the unique key, so concurrent creates cannot overwrite it.
+	_, err := tx.ExecContext(ctx, `
 INSERT INTO identity_providers (
-  provider_key, name, provider_type, issuer_url, client_id, client_secret, redirect_url, scopes, allow_email_linking, allowed_email_domains, required_claims_json, sync_email, sync_full_name, sync_role, department_claim_key, role_claim_key, default_role_id, role_mapping_json, status
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON DUPLICATE KEY UPDATE
-  name = VALUES(name),
-  provider_type = VALUES(provider_type),
-  issuer_url = VALUES(issuer_url),
-  client_id = COALESCE(VALUES(client_id), client_id),
-  client_secret = COALESCE(?, client_secret),
-  redirect_url = COALESCE(VALUES(redirect_url), redirect_url),
-  scopes = COALESCE(VALUES(scopes), scopes),
-  allow_email_linking = CASE WHEN ? THEN VALUES(allow_email_linking) ELSE allow_email_linking END,
-  allowed_email_domains = CASE WHEN ? THEN VALUES(allowed_email_domains) ELSE allowed_email_domains END,
-  required_claims_json = CASE WHEN ? THEN VALUES(required_claims_json) ELSE required_claims_json END,
-  sync_email = CASE WHEN ? THEN VALUES(sync_email) ELSE sync_email END,
-  sync_full_name = CASE WHEN ? THEN VALUES(sync_full_name) ELSE sync_full_name END,
-  sync_role = CASE WHEN ? THEN VALUES(sync_role) ELSE sync_role END,
-  department_claim_key = CASE WHEN ? THEN VALUES(department_claim_key) ELSE department_claim_key END,
-  role_claim_key = CASE WHEN ? THEN VALUES(role_claim_key) ELSE role_claim_key END,
-  default_role_id = CASE WHEN ? THEN VALUES(default_role_id) ELSE default_role_id END,
-  role_mapping_json = CASE WHEN ? THEN VALUES(role_mapping_json) ELSE role_mapping_json END,
-  status = VALUES(status),
-  updated_at = UTC_TIMESTAMP(),
-  id = LAST_INSERT_ID(id)
-`,
-		strings.TrimSpace(p.ProviderKey),
-		strings.TrimSpace(p.Name),
-		strings.TrimSpace(p.Type),
-		nullString(strings.TrimSpace(p.IssuerURL)),
-		nullString(strings.TrimSpace(p.ClientID)),
-		clientSecret,
-		nullString(strings.TrimSpace(p.RedirectURL)),
-		nullString(joinScopes(p.Scopes)),
-		allowEmailLinking,
-		allowedEmailDomains,
-		requiredClaimsJSON,
-		syncEmail,
-		syncFullName,
-		syncRole,
-		departmentClaimKey,
-		roleClaimKey,
-		defaultRoleID,
-		roleMappingsJSON,
-		strings.TrimSpace(p.Status),
-		clientSecret,
-		p.ApplyEmailLinkingPolicy,
-		p.ApplyAllowedEmailDomainPolicy,
-		p.ApplyRequiredClaimsPolicy,
-		p.ApplyProfileSyncPolicy,
-		p.ApplyProfileSyncPolicy,
-		p.ApplyProfileSyncPolicy,
-		p.ApplyProfileSyncPolicy,
-		p.ApplyRoleMappingConfig,
-		p.ApplyRoleMappingConfig,
-		p.ApplyRoleMappingConfig,
-	)
-	if err != nil {
-		return domainiam.IdentityProvider{}, err
+  provider_key, name, provider_type, issuer_url, client_id, redirect_url, scopes, allow_email_linking,
+  allowed_email_domains, required_claims_json, sync_email, sync_full_name, sync_role, department_claim_key,
+  role_claim_key, default_role_id, role_mapping_json, status
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`, p.ProviderKey, p.Name, p.Type, nullString(p.IssuerURL), nullString(p.ClientID),
+		nullString(p.RedirectURL), nullString(joinScopes(p.Scopes)), !p.ApplyEmailLinkingPolicy || p.AllowEmailLinking,
+		nullString(joinScopes(p.AllowedEmailDomains)), nullString(marshalRequiredClaims(p.RequiredClaims)),
+		p.ApplyProfileSyncPolicy && p.SyncEmail, p.ApplyProfileSyncPolicy && p.SyncFullName, !p.ApplyProfileSyncPolicy || p.SyncRole,
+		nullString(p.DepartmentClaimKey), nullString(p.RoleClaimKey), nullRoleID(p.DefaultRoleID),
+		nullString(marshalRoleMappings(p.RoleMappings)), p.Status)
+	if mysqldb.IsDuplicateKeyErr(err) {
+		return portscommon.ErrConflict
 	}
-
-	id, err := res.LastInsertId()
 	if err != nil {
-		return domainiam.IdentityProvider{}, err
+		return err
 	}
-	return r.getByID(ctx, uint64(id))
+	return r.writeSecret(ctx, tx, p.ProviderKey, p.ClientSecret)
 }
 
-func (r *Repository) getByID(ctx context.Context, identityProviderID uint64) (domainiam.IdentityProvider, error) {
-	row := r.db.QueryRowContext(ctx, `
-SELECT id, provider_key, name, provider_type, issuer_url, client_id, client_secret, redirect_url, scopes, allow_email_linking, allowed_email_domains, required_claims_json, sync_email, sync_full_name, sync_role, department_claim_key, role_claim_key, default_role_id, role_mapping_json, status, created_at, updated_at
+func (r *Repository) update(ctx context.Context, tx *mysqldb.Tx, p portsiam.IdentityProviderUpsertParams) error {
+	var id uint64
+	var key string
+	var issuer sql.NullString
+	var metadataOnly bool
+	err := tx.QueryRowContext(ctx, `
+SELECT id, provider_key, issuer_url, metadata_only
 FROM identity_providers
+WHERE provider_key = ?
+FOR UPDATE
+`, p.ProviderKey).Scan(&id, &key, &issuer, &metadataOnly)
+	if errors.Is(err, sql.ErrNoRows) {
+		return portscommon.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if metadataOnly {
+		return portscommon.ErrConflict
+	}
+	if issuer.String != p.IssuerURL {
+		// Link creation locks the same provider before writing the external identity.
+		var externalIdentityID uint64
+		err := tx.QueryRowContext(ctx, `
+SELECT id FROM external_identities WHERE identity_provider_id = ? LIMIT 1 FOR UPDATE
+`, id).Scan(&externalIdentityID)
+		if err == nil {
+			return portscommon.ErrConflict
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+
+	_, err = tx.ExecContext(ctx, `
+UPDATE identity_providers
+SET name = ?,
+    provider_type = ?,
+    issuer_url = ?,
+    client_id = COALESCE(?, client_id),
+    redirect_url = COALESCE(?, redirect_url),
+    scopes = COALESCE(?, scopes),
+    allow_email_linking = IF(?, ?, allow_email_linking),
+    allowed_email_domains = IF(?, ?, allowed_email_domains),
+    required_claims_json = IF(?, ?, required_claims_json),
+    sync_email = IF(?, ?, sync_email),
+    sync_full_name = IF(?, ?, sync_full_name),
+    sync_role = IF(?, ?, sync_role),
+    department_claim_key = IF(?, ?, department_claim_key),
+    role_claim_key = IF(?, ?, role_claim_key),
+    default_role_id = IF(?, ?, default_role_id),
+    role_mapping_json = IF(?, ?, role_mapping_json),
+    status = ?,
+    last_test_at = NULL,
+    last_test_success = FALSE,
+    last_test_message = NULL,
+    updated_at = CURRENT_TIMESTAMP(6)
 WHERE id = ?
-`, identityProviderID)
-	return scanIdentityProvider(row)
+`, p.Name, p.Type, nullString(p.IssuerURL), nullString(p.ClientID), nullString(p.RedirectURL), nullString(joinScopes(p.Scopes)),
+		p.ApplyEmailLinkingPolicy, p.AllowEmailLinking,
+		p.ApplyAllowedEmailDomainPolicy, nullString(joinScopes(p.AllowedEmailDomains)),
+		p.ApplyRequiredClaimsPolicy, nullString(marshalRequiredClaims(p.RequiredClaims)),
+		p.ApplyProfileSyncPolicy, p.SyncEmail,
+		p.ApplyProfileSyncPolicy, p.SyncFullName,
+		p.ApplyProfileSyncPolicy, p.SyncRole,
+		p.ApplyProfileSyncPolicy, nullString(p.DepartmentClaimKey),
+		p.ApplyRoleMappingConfig, nullString(p.RoleClaimKey),
+		p.ApplyRoleMappingConfig, nullRoleID(p.DefaultRoleID),
+		p.ApplyRoleMappingConfig, nullString(marshalRoleMappings(p.RoleMappings)),
+		p.Status, id)
+	if err != nil {
+		return err
+	}
+	return r.writeSecret(ctx, tx, key, p.ClientSecret)
 }
 
-func scanIdentityProvider(scanner interface{ Scan(dest ...any) error }) (domainiam.IdentityProvider, error) {
+func (r *Repository) writeSecret(ctx context.Context, tx *mysqldb.Tx, providerKey string, secret *string) error {
+	if secret == nil || strings.TrimSpace(*secret) == "" {
+		return nil
+	}
+	return r.saveEncryptedSecret(ctx, tx, providerKey, *secret)
+}
+
+func (r *Repository) saveEncryptedSecret(ctx context.Context, tx *mysqldb.Tx, providerKey, secret string) error {
+	sealed, err := r.secrets.encrypt(providerKey, secret)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+UPDATE identity_providers
+SET client_secret = ?, client_secret_key_id = ?, updated_at = updated_at
+WHERE provider_key = ?
+`, sealed, r.secrets.activeKeyID, providerKey)
+	return err
+}
+
+func (r *Repository) scanIdentityProvider(scanner interface{ Scan(dest ...any) error }, listing bool) (domainiam.IdentityProvider, error) {
 	var (
 		item                domainiam.IdentityProvider
 		issuerURL           sql.NullString
 		clientID            sql.NullString
 		clientSecret        sql.NullString
+		clientSecretKeyID   sql.NullString
 		redirectURL         sql.NullString
 		scopes              sql.NullString
-		allowEmailLinking   bool
 		allowedEmailDomains sql.NullString
 		requiredClaimsJSON  sql.NullString
-		syncEmail           bool
-		syncFullName        bool
-		syncRole            bool
 		departmentClaimKey  sql.NullString
 		roleClaimKey        sql.NullString
-		defaultRoleID       sql.NullInt64
+		defaultRoleID       sql.Null[uint64]
 		roleMappingsJSON    sql.NullString
-		statusText          string
-		typeText            string
+		lastTestAt          sql.NullTime
+		lastTestMessage     sql.NullString
 	)
 
 	err := scanner.Scan(
-		&item.ID,
-		&item.ProviderKey,
-		&item.Name,
-		&typeText,
-		&issuerURL,
-		&clientID,
-		&clientSecret,
-		&redirectURL,
-		&scopes,
-		&allowEmailLinking,
-		&allowedEmailDomains,
-		&requiredClaimsJSON,
-		&syncEmail,
-		&syncFullName,
-		&syncRole,
-		&departmentClaimKey,
-		&roleClaimKey,
-		&defaultRoleID,
-		&roleMappingsJSON,
-		&statusText,
-		&item.CreatedAt,
-		&item.UpdatedAt,
+		&item.ID, &item.ProviderKey, &item.Name, &item.Type, &issuerURL, &clientID, &clientSecret, &clientSecretKeyID,
+		&redirectURL, &scopes, &item.AllowEmailLinking, &allowedEmailDomains, &requiredClaimsJSON, &item.SyncEmail,
+		&item.SyncFullName, &item.SyncRole, &departmentClaimKey, &roleClaimKey, &defaultRoleID, &roleMappingsJSON,
+		&item.Status, &item.MetadataOnly, &lastTestAt, &item.LastTestSuccess, &lastTestMessage, &item.CreatedAt, &item.UpdatedAt,
 	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domainiam.IdentityProvider{}, portscommon.ErrNotFound
+	}
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domainiam.IdentityProvider{}, portscommon.ErrNotFound
-		}
 		return domainiam.IdentityProvider{}, err
 	}
 
-	item.Type = typeText
-	item.IssuerURL = nullStringValue(issuerURL)
-	item.ClientID = nullStringValue(clientID)
-	item.ClientSecret = nullStringValue(clientSecret)
-	item.RedirectURL = nullStringValue(redirectURL)
-	item.Scopes = splitScopes(nullStringValue(scopes))
-	item.AllowEmailLinking = allowEmailLinking
-	item.AllowedEmailDomains = splitScopes(nullStringValue(allowedEmailDomains))
-	item.RequiredClaims = unmarshalRequiredClaims(nullStringValue(requiredClaimsJSON))
-	item.SyncEmail = syncEmail
-	item.SyncFullName = syncFullName
-	item.SyncRole = syncRole
-	item.DepartmentClaimKey = nullStringValue(departmentClaimKey)
-	item.RoleClaimKey = nullStringValue(roleClaimKey)
-	if defaultRoleID.Valid && defaultRoleID.Int64 > 0 {
-		item.DefaultRoleID = uint64(defaultRoleID.Int64)
+	item.ClientSecret, err = r.secrets.decrypt(item.ProviderKey, clientSecret.String, clientSecretKeyID.String)
+	if err != nil {
+		// A failed credential must disable only this provider. Point reads and
+		// transactional updates still fail closed, including preservation on edit.
+		if !listing {
+			return domainiam.IdentityProvider{}, err
+		}
+		item.ClientSecret = ""
+		item.CredentialUnavailable = true
 	}
-	item.RoleMappings = unmarshalRoleMappings(nullStringValue(roleMappingsJSON))
-	item.Status = domainiam.EntityStatus(statusText)
+	item.IssuerURL = issuerURL.String
+	item.ClientID = clientID.String
+	item.RedirectURL = redirectURL.String
+	item.Scopes = splitScopes(scopes.String)
+	item.AllowedEmailDomains = splitScopes(allowedEmailDomains.String)
+	item.RequiredClaims = unmarshalRequiredClaims(requiredClaimsJSON.String)
+	item.DepartmentClaimKey = departmentClaimKey.String
+	item.RoleClaimKey = roleClaimKey.String
+	item.DefaultRoleID = defaultRoleID.V
+	item.RoleMappings = unmarshalRoleMappings(roleMappingsJSON.String)
+	if lastTestAt.Valid {
+		item.LastTestAt = lastTestAt.Time.UTC()
+		item.LastTestMessage = lastTestMessage.String
+	}
 	item.Normalize()
 	return item, nil
 }
 
-func nullString(v string) sql.NullString {
-	return sql.NullString{String: v, Valid: strings.TrimSpace(v) != ""}
+func nullRoleID(id uint64) sql.Null[uint64] {
+	return sql.Null[uint64]{V: id, Valid: id > 0}
 }
 
-func nullStringValue(v sql.NullString) string {
-	if !v.Valid {
-		return ""
-	}
-	return v.String
+func nullString(v string) sql.NullString {
+	return sql.NullString{String: v, Valid: strings.TrimSpace(v) != ""}
 }
 
 func joinScopes(scopes []string) string {

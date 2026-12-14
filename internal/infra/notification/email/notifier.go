@@ -157,6 +157,14 @@ func newWithSender(cfg Config, recipients []string, mailSender sender, observer 
 }
 
 func (n *Notifier) NotifyAlertOpened(_ context.Context, alert domainsystem.Alert) {
+	n.enqueueAlert(alert)
+}
+
+func (n *Notifier) NotifyAlertEscalated(_ context.Context, alert domainsystem.Alert) {
+	n.enqueueAlert(alerttemplate.Escalated(alert))
+}
+
+func (n *Notifier) enqueueAlert(alert domainsystem.Alert) {
 	if n == nil {
 		return
 	}

@@ -118,3 +118,12 @@ O arquivo `.env` fornece as credenciais do MySQL e as duas strings de conexão e
 - `/readyz` consulta o MySQL com prazo de 750 ms. O health gRPC acompanha a dependência a cada segundo. A instância retira a prontidão antes de drenar o gRPC e compartilha uma janela total de 10 s com os notificadores.
 - O retry durável de webhook reserva cada entrega durante 60 s com orçamento de 45 s para a tentativa. Drene os dispatchers antigos antes de iniciar as réplicas da versão nova para preservar a posse durante a troca.
 - Produção deve sempre definir explicitamente os endpoints/secrets dos canais realmente habilitados; não dependa de defaults vazios.
+
+## Chaves dos provedores de identidade
+
+Para usar segredos de provedores OIDC, configure as duas variáveis no processo. O Compose aceita um arquivo local `.env.runtime`. Preserve as chaves anteriores durante a rotação até concluir a migração dos segredos.
+
+| Variável | Uso | Padrão | Descrição |
+| --- | --- | --- | --- |
+| `SSO_CLIENT_SECRET_ACTIVE_KEY_ID` | Condicional | vazio | Identificador da chave usada para gravar segredos de provedores administrados pelo painel. Aceita de 1 a 64 caracteres entre letras ASCII, números, hífen e sublinhado. |
+| `SSO_CLIENT_SECRET_KEYS` | Condicional | vazio | Objeto JSON que associa IDs a chaves AES-256 de 32 bytes em Base64 padrão. O serviço usa o ID salvo no banco para escolher a chave de leitura. |

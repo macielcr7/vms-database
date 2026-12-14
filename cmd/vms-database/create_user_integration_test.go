@@ -46,6 +46,12 @@ func TestSmoke_ProvisionUser(t *testing.T) {
 
 	for _, grant := range []struct{ role, permission string }{
 		{"admin", "users.write"},
+		{"admin", "recording_schedules.read"},
+		{"admin", "recording_schedules.write"},
+		{"admin", "evidence.read"},
+		{"admin", "service_accounts.read"},
+		{"admin", "service_accounts.write"},
+		{"admin", "service_accounts.delete"},
 		{"operator", "recordings.write"},
 		{"viewer", "cameras.read"},
 	} {

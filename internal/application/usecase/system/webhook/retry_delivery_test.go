@@ -130,6 +130,23 @@ func TestRetryDeliveryUseCase_RetriesManagedAlertEvent(t *testing.T) {
 	}
 }
 
+func TestRetryDeliveryUseCase_PreservesEscalationEvent(t *testing.T) {
+	id := uint64(8)
+	tester := &retryTesterSpy{}
+	uc := RetryDeliveryUseCase{
+		Repo: retryRepoStub{delivery: domainsystem.WebhookDelivery{
+			ID: 42, EndpointID: &id, EndpointScope: domainsystem.WebhookDeliveryScopeManaged, AlertID: 91,
+			WebhookEvent: "system_alert.escalated", Status: domainsystem.WebhookDeliveryStatusFailed,
+		}},
+		Alerts: retryAlertReaderStub{alert: domainsystem.Alert{ID: 91, AlertType: domainsystem.VideoDegraded, Severity: domainsystem.AlertSeverityHigh}},
+		Tester: tester,
+	}
+	if _, err := uc.Execute(t.Context(), 42); err != nil || tester.alertEndpointID != id ||
+		tester.alertWebhookName != "system_alert.escalated" || tester.alert.ID != 91 {
+		t.Fatalf("tester=%+v err=%v", tester, err)
+	}
+}
+
 func TestRetryDeliveryUseCase_RejectsNonRetryableDelivery(t *testing.T) {
 	endpointID := uint64(7)
 	uc := RetryDeliveryUseCase{

@@ -9,6 +9,7 @@ import (
 
 type DeleteInput struct {
 	ExternalIdentityID uint64
+	ExpectedUserID     uint64
 }
 
 type DeleteUseCase struct {
@@ -22,5 +23,5 @@ func (uc DeleteUseCase) Execute(ctx context.Context, in DeleteInput) error {
 	if in.ExternalIdentityID == 0 {
 		return fmt.Errorf("%w: external_identity_id is required", ErrInvalidInput)
 	}
-	return uc.Repo.Delete(ctx, in.ExternalIdentityID)
+	return uc.Repo.Delete(ctx, in.ExternalIdentityID, in.ExpectedUserID)
 }

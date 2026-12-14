@@ -6,9 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/macielcr7/vms-database/internal/infra/api/grpc/admission"
 	mysqlinfra "github.com/macielcr7/vms-database/internal/infra/database/mysql"
+	mediapb "github.com/macielcr7/vms-proto-go/gen/database/media"
 	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/stats"
 )
 
 func TestNew_RequiresDB(t *testing.T) {
@@ -46,6 +49,36 @@ func TestUnaryServerInterceptor_RecordsHandledRequest(t *testing.T) {
 		"code":    "OK",
 	}, 1) {
 		t.Fatalf("expected handled counter with labels service/method/code=OK")
+	}
+}
+
+func TestGRPCAdmissionMetricsRecordClassAndResponseBytes(t *testing.T) {
+	registry, err := New(&mysqlinfra.DB{DB: &sql.DB{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.AddGRPCInFlight(admission.Bulk, 1)
+	registry.AddGRPCQueued(admission.Bulk, 1)
+	registry.RejectGRPCAdmission(admission.Bulk)
+	handler := registry.GRPCPayloadStats()
+	ctx := handler.TagRPC(t.Context(), &stats.RPCTagInfo{FullMethodName: mediapb.VmsDatabaseMediaService_ListBulkOperationJobItems_FullMethodName})
+	handler.HandleRPC(ctx, &stats.OutPayload{Length: 1024})
+	families, err := registry.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"vms_database_grpc_server_in_flight", "vms_database_grpc_server_queued"} {
+		metric := findMetricFamily(t, families, name).GetMetric()[0]
+		if !hasLabels(metric, map[string]string{"class": "bulk"}) || metric.GetGauge().GetValue() != 1 {
+			t.Fatalf("%s = %v", name, metric)
+		}
+	}
+	if !hasCounterMetric(findMetricFamily(t, families, "vms_database_grpc_server_admission_rejected_total"), map[string]string{"class": "bulk"}, 1) {
+		t.Fatal("bulk rejection was not recorded")
+	}
+	response := findMetricFamily(t, families, "vms_database_grpc_server_response_bytes").GetMetric()[0]
+	if !hasLabels(response, map[string]string{"class": "bulk"}) || response.GetHistogram().GetSampleSum() != 1024 {
+		t.Fatalf("bulk response bytes = %v", response)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 )
 
 type fakeGetRecordingRepo struct {
+	fakeRecordingRepo
 	item  domainmedia.Recording
 	err   error
 	gotID uint64

@@ -9,6 +9,7 @@ import (
 type PeriodRun struct {
 	Acquired                      bool
 	ReplayProvenUnstarted         bool
+	AutoRecoveryChannel           *uint32
 	PeriodStatus                  string
 	ID, DvrID, CameraID, UserID   uint64
 	StartTime, EndTime, ReleaseAt time.Time

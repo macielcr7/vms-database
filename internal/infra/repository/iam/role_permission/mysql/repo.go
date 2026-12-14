@@ -65,6 +65,35 @@ LIMIT ? OFFSET ?
 	return out, uint64(totalI64), nil
 }
 
+// ListActiveKeys reads a role's active permission keys after the given permission ID.
+func (r *Repository) ListActiveKeys(ctx context.Context, roleID, afterPermissionID uint64, limit int) ([]portsiam.ActiveRolePermissionKey, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT rp.permission_id, p.permission
+FROM role_permissions rp
+JOIN permissions p ON p.id = rp.permission_id
+WHERE rp.role_id = ? AND rp.permission_id > ? AND p.status = 'active'
+ORDER BY rp.permission_id ASC
+LIMIT ?
+`, roleID, afterPermissionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var keys []portsiam.ActiveRolePermissionKey
+	for rows.Next() {
+		var item portsiam.ActiveRolePermissionKey
+		if err := rows.Scan(&item.PermissionID, &item.Key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
 func (r *Repository) Get(ctx context.Context, rolePermissionID uint64) (iam.RolePermission, error) {
 	row := r.db.QueryRowContext(ctx, `
 SELECT id, role_id, permission_id, granted_by, created_at

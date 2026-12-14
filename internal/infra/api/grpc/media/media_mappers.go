@@ -27,9 +27,11 @@ func mapMediaRecording(r media.Recording) *mediapb.Recording {
 		StatusMessage:          r.StatusMessage,
 		ReplacementRecordingId: r.ReplacementRecordingID,
 		RootRecordingId:        r.RootRecordingID,
+		ContinuationGeneration: r.ContinuationGeneration,
 		ConversionStatus:       mapConversionStatusFromDB(r.ConversionStatus),
 		ConversionGeneration:   r.ConversionGeneration,
 		SourceFrameRate:        r.SourceFrameRate,
+		CapturedDurationMs:     r.CapturedDurationMS,
 		Mp4FileName:            r.Mp4FileName,
 		Mp4FilePath:            r.Mp4FilePath,
 		Mp4FileSize:            r.Mp4FileSize,
@@ -57,6 +59,7 @@ func mapMediaReplaySession(r media.ReplaySession) *mediapb.ReplaySession {
 		FileSize:             r.FileSize,
 		ConversionStatus:     mapConversionStatusFromDB(r.ConversionStatus),
 		ConversionGeneration: r.ConversionGeneration,
+		CaptureGeneration:    r.CaptureGeneration,
 		SourceFrameRate:      r.SourceFrameRate,
 		Mp4FileName:          r.Mp4FileName,
 		Mp4FilePath:          r.Mp4FilePath,
@@ -82,6 +85,7 @@ func mapMediaPeriodRecording(r media.PeriodRecording) *mediapb.PeriodRecording {
 		Status:          mapPeriodRecordingStatusFromDB(r.Status),
 		StatusMessage:   r.StatusMessage,
 		ReplaySessionId: r.ReplaySessionID,
+		MediaState:      string(r.MediaState),
 	}
 	if !r.CreatedAt.IsZero() {
 		out.CreatedAt = grpcshared.ToTimestamp(r.CreatedAt)
@@ -132,16 +136,30 @@ func mapMediaLiveWallLayout(item media.LiveWallLayout) *mediapb.LiveWallLayout {
 
 func mapMediaRecordingSchedule(s media.RecordingSchedule) *mediapb.RecordingSchedule {
 	out := &mediapb.RecordingSchedule{
-		Id:           s.ID,
-		DvrId:        s.DvrID,
-		CameraId:     s.CameraID,
-		UserId:       s.UserID,
-		ScheduleName: s.ScheduleName,
-		Enabled:      s.Enabled,
-		StartTime:    s.StartTime,
-		EndTime:      s.EndTime,
-		DaysOfWeek:   append([]uint32(nil), s.DaysOfWeek...),
-		Status:       s.Status,
+		RunsTruncated: s.RunsTruncated,
+		Id:            s.ID,
+		DvrId:         s.DvrID,
+		CameraId:      s.CameraID,
+		UserId:        s.UserID,
+		ScheduleName:  s.ScheduleName,
+		Enabled:       s.Enabled,
+		StartTime:     s.StartTime,
+		EndTime:       s.EndTime,
+		DaysOfWeek:    append([]uint32(nil), s.DaysOfWeek...),
+		Status:        s.Status,
+	}
+	for _, run := range s.Runs {
+		item := &mediapb.RecordingScheduleRun{ScheduledStart: grpcshared.ToTimestamp(run.ScheduledStart)}
+		if run.RecordingID != 0 {
+			item.RecordingId = &run.RecordingID
+		}
+		if run.Outcome != "" {
+			item.Outcome = &run.Outcome
+		}
+		if run.OutcomeReason != "" {
+			item.OutcomeReason = &run.OutcomeReason
+		}
+		out.Runs = append(out.Runs, item)
 	}
 	if s.ProfileID != 0 {
 		out.EffectiveProfileId = &s.ProfileID

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	domainiam "github.com/macielcr7/vms-database/internal/domain/entity/iam"
+	"github.com/macielcr7/vms-database/internal/domain/entity/idempotency"
 	portscommon "github.com/macielcr7/vms-database/internal/domain/repository/common"
 )
 
@@ -21,6 +22,7 @@ type ServiceAccountCreateParams struct {
 	Description      string
 	RoleID           uint64
 	Status           string
+	SecretIssuance   *idempotency.ExecutionRef
 }
 
 type ServiceAccountUpdatePatch struct {
@@ -29,6 +31,7 @@ type ServiceAccountUpdatePatch struct {
 	Description      *string
 	RoleID           *uint64
 	Status           *string
+	SecretIssuance   *idempotency.ExecutionRef
 }
 
 type ServiceAccountRepository interface {

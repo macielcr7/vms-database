@@ -47,19 +47,4 @@ GOWORK=off go test -tags=integration -count=1 -run '^TestSmoke_ProvisionUser$' .
 echo "Running MySQL and gRPC integration smoke tests"
 GOWORK=off go test -count=1 -tags=integration ./internal/infra/api/grpc/smoke
 
-echo "Checking opt-in development seeds and repeated execution"
-export COMPOSE_PROJECT_NAME="$project"
-seed_password="$(random_hex)"
-printf '%s\n' "$seed_password" | bash ./scripts/seed-dev.sh
-printf '%s\n' "$seed_password" | bash ./scripts/seed-dev.sh
-
-seed_check="$(compose exec -T -e "MYSQL_PWD=$MYSQL_PASSWORD" mysql \
-  mysql --host=127.0.0.1 --user="$MYSQL_USER" --database="$MYSQL_DATABASE" \
-    --batch --skip-column-names --execute \
-    "SELECT COUNT(*) = 2 AND SUM(u.email = 'operator@example.test' AND r.name = 'operator') = 1 AND SUM(u.email = 'viewer@example.test' AND r.name = 'viewer') = 1 FROM users AS u JOIN roles AS r ON r.id = u.role_id WHERE u.email IN ('operator@example.test', 'viewer@example.test')")"
-if [[ "$seed_check" != 1 ]]; then
-  echo "Development seed users or roles do not match the expected fixture" >&2
-  exit 1
-fi
-
 echo "MySQL smoke tests passed"

@@ -151,13 +151,14 @@ func (db *DB) QueryRowContext(ctx context.Context, query string, args ...any) Ro
 		}
 	}
 
+	startedAt := time.Now()
 	return &Row{
 		row:        db.DB.QueryRowContext(ctx, query, args...),
 		observer:   db.observer,
 		repository: db.repository,
 		statement:  classifyStatement(query),
 		kind:       "query_row",
-		startedAt:  time.Now(),
+		startedAt:  startedAt,
 	}
 }
 
@@ -206,13 +207,14 @@ func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) Ro
 		}
 	}
 
+	startedAt := time.Now()
 	return &Row{
 		row:        tx.Tx.QueryRowContext(ctx, query, args...),
 		observer:   tx.observer,
 		repository: tx.repository,
 		statement:  classifyStatement(query),
 		kind:       "query_row",
-		startedAt:  time.Now(),
+		startedAt:  startedAt,
 	}
 }
 

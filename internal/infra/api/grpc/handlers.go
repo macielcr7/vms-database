@@ -2,7 +2,9 @@ package grpc
 
 import (
 	portnotification "github.com/macielcr7/vms-database/internal/application/port/notification"
+	usecasealert "github.com/macielcr7/vms-database/internal/application/usecase/system/alert"
 	usecasewebhook "github.com/macielcr7/vms-database/internal/application/usecase/system/webhook"
+	portssystem "github.com/macielcr7/vms-database/internal/domain/repository/system"
 	grpcatalog "github.com/macielcr7/vms-database/internal/infra/api/grpc/catalog"
 	grpccore "github.com/macielcr7/vms-database/internal/infra/api/grpc/core"
 	grpcengine "github.com/macielcr7/vms-database/internal/infra/api/grpc/engine"
@@ -54,6 +56,9 @@ func NewHandlers(deps Deps, webhookTester usecasewebhook.EndpointTester, openedA
 		deps.EvidenceArtifacts,
 		deps.Clock,
 	).WithMediaMaintenance(deps.MediaMaintenance)
+	if repo, ok := deps.SystemAlerts.(portssystem.ConversionAlertRepository); ok {
+		media.WithConversionAlertRecovery(usecasealert.ResolveRecoveredConversionUseCase{Repo: repo, ResolvedNotifier: resolvedAlertNotifier})
+	}
 	auth := grpcauth.NewAuthHandler(deps.Users, deps.ServiceAccounts, deps.Sessions, deps.LoginLockouts, deps.ActivityLogs, deps.Hasher, deps.Clock)
 	engine := grpcengine.NewEngineHandler(core)
 	system := grpcsystem.NewSystemHandler(deps.SystemConfig, deps.SystemAlerts, deps.SystemWebhooks, webhookTester, openedAlertNotifier, repeatAlertNotifier, acknowledgedAlertNotifier, resolvedAlertNotifier)

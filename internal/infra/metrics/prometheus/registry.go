@@ -21,6 +21,7 @@ type Registry struct {
 	registry               *prom.Registry
 	grpcHandledTotal       *prom.CounterVec
 	grpcHandlingSeconds    *prom.HistogramVec
+	grpcAdmission          grpcAdmissionMetrics
 	repositoryQuerySeconds *prom.HistogramVec
 	alertWebhookTotal      *prom.CounterVec
 	alertWebhookSeconds    *prom.HistogramVec
@@ -134,6 +135,7 @@ func New(db *mysqlinfra.DB) (*Registry, error) {
 		registry:               registry,
 		grpcHandledTotal:       grpcHandledTotal,
 		grpcHandlingSeconds:    grpcHandlingSeconds,
+		grpcAdmission:          registerGRPCAdmission(registry),
 		repositoryQuerySeconds: repositoryQuerySeconds,
 		alertWebhookTotal:      alertWebhookTotal,
 		alertWebhookSeconds:    alertWebhookSeconds,

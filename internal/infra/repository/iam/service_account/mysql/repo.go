@@ -5,12 +5,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/macielcr7/vms-database/internal/domain/entity/iam"
+	"github.com/macielcr7/vms-database/internal/domain/entity/idempotency"
 	portscommon "github.com/macielcr7/vms-database/internal/domain/repository/common"
 	portsiam "github.com/macielcr7/vms-database/internal/domain/repository/iam"
 	mysqldb "github.com/macielcr7/vms-database/internal/infra/database/mysql"
+	idempotencymysql "github.com/macielcr7/vms-database/internal/infra/repository/idempotency/key/mysql"
 )
 
 type Repository struct {
@@ -99,7 +102,16 @@ LIMIT ? OFFSET ?
 }
 
 func (r *Repository) Get(ctx context.Context, serviceAccountID uint64) (iam.ServiceAccount, error) {
-	row := r.db.QueryRowContext(ctx, `
+	return getServiceAccount(ctx, r.db, serviceAccountID)
+}
+
+type serviceAccountStore interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) mysqldb.RowScanner
+}
+
+func getServiceAccount(ctx context.Context, db serviceAccountStore, serviceAccountID uint64) (iam.ServiceAccount, error) {
+	row := db.QueryRowContext(ctx, `
 SELECT id, client_id, name, description, role_id, status, last_used_at, created_at, updated_at, client_secret_hash
 FROM service_accounts
 WHERE id = ?
@@ -116,7 +128,13 @@ WHERE id = ?
 }
 
 func (r *Repository) Create(ctx context.Context, p portsiam.ServiceAccountCreateParams) (iam.ServiceAccount, error) {
-	res, err := r.db.ExecContext(ctx, `
+	return r.withSecretIssuance(ctx, p.SecretIssuance, http.StatusCreated, func(db serviceAccountStore) (iam.ServiceAccount, error) {
+		return createServiceAccount(ctx, db, p)
+	})
+}
+
+func createServiceAccount(ctx context.Context, db serviceAccountStore, p portsiam.ServiceAccountCreateParams) (iam.ServiceAccount, error) {
+	res, err := db.ExecContext(ctx, `
 INSERT INTO service_accounts (
   client_id, client_secret_hash, name, description, role_id, status
 ) VALUES (?, ?, ?, ?, ?, ?)
@@ -139,10 +157,16 @@ INSERT INTO service_accounts (
 	if err != nil {
 		return iam.ServiceAccount{}, err
 	}
-	return r.Get(ctx, uint64(id))
+	return getServiceAccount(ctx, db, uint64(id))
 }
 
 func (r *Repository) Update(ctx context.Context, serviceAccountID uint64, patch portsiam.ServiceAccountUpdatePatch) (iam.ServiceAccount, error) {
+	return r.withSecretIssuance(ctx, patch.SecretIssuance, http.StatusOK, func(db serviceAccountStore) (iam.ServiceAccount, error) {
+		return updateServiceAccount(ctx, db, serviceAccountID, patch)
+	})
+}
+
+func updateServiceAccount(ctx context.Context, db serviceAccountStore, serviceAccountID uint64, patch portsiam.ServiceAccountUpdatePatch) (iam.ServiceAccount, error) {
 	set := make([]string, 0, 6)
 	args := make([]any, 0, 8)
 
@@ -172,10 +196,10 @@ func (r *Repository) Update(ctx context.Context, serviceAccountID uint64, patch 
 		args = append(args, strings.TrimSpace(*patch.Status))
 	}
 	if len(set) == 0 {
-		return r.Get(ctx, serviceAccountID)
+		return getServiceAccount(ctx, db, serviceAccountID)
 	}
 
-	res, err := r.db.ExecContext(ctx, "UPDATE service_accounts SET "+strings.Join(set, ", ")+", updated_at = UTC_TIMESTAMP() WHERE id = ?", append(args, serviceAccountID)...)
+	res, err := db.ExecContext(ctx, "UPDATE service_accounts SET "+strings.Join(set, ", ")+", updated_at = UTC_TIMESTAMP() WHERE id = ?", append(args, serviceAccountID)...)
 	if err != nil {
 		if mysqldb.IsDuplicateKeyErr(err) {
 			return iam.ServiceAccount{}, portscommon.ErrConflict
@@ -189,7 +213,26 @@ func (r *Repository) Update(ctx context.Context, serviceAccountID uint64, patch 
 	if affected == 0 {
 		return iam.ServiceAccount{}, portscommon.ErrNotFound
 	}
-	return r.Get(ctx, serviceAccountID)
+	return getServiceAccount(ctx, db, serviceAccountID)
+}
+
+func (r *Repository) withSecretIssuance(ctx context.Context, execution *idempotency.ExecutionRef, status int, mutate func(serviceAccountStore) (iam.ServiceAccount, error)) (iam.ServiceAccount, error) {
+	if execution == nil {
+		return mutate(r.db)
+	}
+	var item iam.ServiceAccount
+	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		if err := idempotencymysql.RecordSecretIssuance(ctx, tx, *execution, status); err != nil {
+			return err
+		}
+		var err error
+		item, err = mutate(tx)
+		return err
+	})
+	if err != nil {
+		return iam.ServiceAccount{}, err
+	}
+	return item, nil
 }
 
 func (r *Repository) Delete(ctx context.Context, serviceAccountID uint64) (bool, error) {

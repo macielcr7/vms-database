@@ -26,28 +26,65 @@ func New(db *mysqldb.DB) *Repository {
 }
 
 func (r *Repository) Create(ctx context.Context, p portsmedia.PeriodRecordingCreateParams) (media.PeriodRecording, error) {
-	res, err := r.db.ExecContext(ctx, `
-INSERT INTO period_recordings (
-  dvr_id, camera_id, user_id, start_time, end_time, release_at, status
-) VALUES (
-  ?, ?, ?, ?, ?, ?, 'pending'
-)
-`,
-		p.DvrID,
-		p.CameraID,
-		sql.NullInt64{Int64: int64(p.UserID), Valid: p.UserID != 0},
-		p.StartTime,
-		p.EndTime,
-		p.ReleaseAt,
-	)
+	// Lock the camera before taking any consistent read. Two operators (including
+	// clients of the existing period endpoint) must observe the same reservation.
+	var id uint64
+	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		var eligible bool
+		err := tx.QueryRowContext(ctx, `SELECT c.status='active' AND c.recording_enabled AND d.status='active'
+FROM cameras c JOIN dvrs d ON d.id=c.dvr_id
+WHERE c.id=? AND d.id=? AND (?=0 OR d.condominium_id=?) FOR UPDATE OF c FOR SHARE OF d`,
+			p.CameraID, p.DvrID, p.CondominiumID, p.CondominiumID).Scan(&eligible)
+		if errors.Is(err, sql.ErrNoRows) {
+			return portscommon.ErrConflict
+		}
+		if err != nil {
+			return err
+		}
+		if p.Assisted && !eligible {
+			return portscommon.ErrConflict
+		}
+
+		err = tx.QueryRowContext(ctx, `SELECT id FROM period_recordings
+WHERE camera_id=? AND dvr_id=? AND start_time=? AND end_time=?
+ AND (assisted_recovery=1 OR ? OR status IN ('pending','scheduled','processing','completed'))
+ORDER BY assisted_recovery DESC, id DESC LIMIT 1`, p.CameraID, p.DvrID, p.StartTime, p.EndTime, p.Assisted).Scan(&id)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+
+		var marker any
+		if p.Assisted {
+			// A catalog refresh can race with confirmation. Never fill a stale gap
+			// over another item, even one that has failed or is still converting.
+			blocked, err := RecoveryBlocked(ctx, tx, p.CameraID, p.StartTime, p.EndTime, false)
+			if err != nil {
+				return err
+			}
+			if blocked {
+				return portscommon.ErrConflict
+			}
+			marker = 1
+		} else if err := CheckAutoOverlap(ctx, tx, p.CameraID, p.StartTime, p.EndTime); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO period_recordings
+(dvr_id,camera_id,user_id,start_time,end_time,release_at,status,assisted_recovery)
+VALUES (?,?,?,?,?,?,'pending',?)`, p.DvrID, p.CameraID, sql.NullInt64{Int64: int64(p.UserID), Valid: p.UserID != 0}, p.StartTime, p.EndTime, p.ReleaseAt, marker)
+		if err != nil {
+			return err
+		}
+		inserted, err := res.LastInsertId()
+		id = uint64(inserted)
+		return err
+	})
 	if err != nil {
 		return media.PeriodRecording{}, err
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return media.PeriodRecording{}, err
-	}
-	return r.Get(ctx, uint64(id))
+	return r.Get(ctx, id)
 }
 
 func (r *Repository) List(ctx context.Context, filter portsmedia.PeriodRecordingListFilter, p portscommon.Pagination) ([]media.PeriodRecording, uint64, error) {
@@ -76,14 +113,12 @@ func (r *Repository) List(ctx context.Context, filter portsmedia.PeriodRecording
 	query := strings.TrimSpace(filter.Query)
 	queryLike := "%" + query + "%"
 
-	var totalI64 int64
-	err := r.db.QueryRowContext(ctx, `
-SELECT COUNT(*)
-FROM period_recordings p
+	from := `FROM period_recordings p
 JOIN dvrs d ON d.id = p.dvr_id
-WHERE (? = 0 OR dvr_id = ?)
-  AND (? = 0 OR camera_id = ?)
-  AND (? = 0 OR user_id = ?)
+`
+	where := `WHERE (? = 0 OR p.dvr_id = ?)
+  AND (? = 0 OR p.camera_id = ?)
+  AND (? = 0 OR p.user_id = ?)
   AND (? = 0 OR d.condominium_id = ?)
   AND (? = '' OR p.status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
   AND (? = '' OR (
@@ -91,7 +126,15 @@ WHERE (? = 0 OR dvr_id = ?)
     OR CAST(p.id AS CHAR) LIKE ?
     OR CAST(COALESCE(p.replay_session_id, 0) AS CHAR) LIKE ?
   ))
-`, filter.DvrID, filter.DvrID, filter.CameraID, filter.CameraID, filter.UserID, filter.UserID, filter.CondominiumID, filter.CondominiumID, status, status, query, queryLike, queryLike, queryLike).Scan(&totalI64)
+`
+	args := []any{filter.DvrID, filter.DvrID, filter.CameraID, filter.CameraID, filter.UserID, filter.UserID, filter.CondominiumID, filter.CondominiumID, status, status, query, queryLike, queryLike, queryLike}
+	if filter.Window != nil {
+		from, to := filter.Window.WholeSecondBounds()
+		where += " AND p.start_time < ? AND p.end_time > ?"
+		args = append(args, to, from)
+	}
+	var totalI64 int64
+	err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) "+from+where, args...).Scan(&totalI64)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -103,25 +146,7 @@ WHERE (? = 0 OR dvr_id = ?)
 	}
 
 	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
-SELECT
-  p.id, p.dvr_id, p.camera_id, p.user_id, p.start_time, p.end_time, p.release_at, p.status, p.status_message,
-  COALESCE(d.condominium_id, 0) AS condominium_id,
-  p.replay_session_id, p.created_at, p.updated_at
-FROM period_recordings p
-JOIN dvrs d ON d.id = p.dvr_id
-WHERE (? = 0 OR dvr_id = ?)
-  AND (? = 0 OR camera_id = ?)
-  AND (? = 0 OR user_id = ?)
-  AND (? = 0 OR d.condominium_id = ?)
-  AND (? = '' OR p.status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
-  AND (? = '' OR (
-    p.status_message COLLATE utf8mb4_unicode_ci LIKE ?
-    OR CAST(p.id AS CHAR) LIKE ?
-    OR CAST(COALESCE(p.replay_session_id, 0) AS CHAR) LIKE ?
-  ))
-ORDER BY %s
-LIMIT ? OFFSET ?
-`, orderBy), filter.DvrID, filter.DvrID, filter.CameraID, filter.CameraID, filter.UserID, filter.UserID, filter.CondominiumID, filter.CondominiumID, status, status, query, queryLike, queryLike, queryLike, limit, offset)
+SELECT`+periodRecordingColumns+from+periodRecordingReplayJoin+where+` ORDER BY %s LIMIT ? OFFSET ?`, orderBy), append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -136,13 +161,9 @@ LIMIT ? OFFSET ?
 
 func (r *Repository) Get(ctx context.Context, periodRecordingID uint64) (media.PeriodRecording, error) {
 	row := r.db.QueryRowContext(ctx, `
-SELECT
-  p.id, p.dvr_id, p.camera_id, p.user_id, p.start_time, p.end_time, p.release_at, p.status, p.status_message,
-  COALESCE(d.condominium_id, 0) AS condominium_id,
-  p.replay_session_id, p.created_at, p.updated_at
-FROM period_recordings p
+SELECT`+periodRecordingColumns+`FROM period_recordings p
 JOIN dvrs d ON d.id = p.dvr_id
-WHERE p.id = ?
+`+periodRecordingReplayJoin+`WHERE p.id = ?
 `, periodRecordingID)
 
 	item, err := scanPeriodRecording(row)
@@ -186,7 +207,7 @@ func (r *Repository) UpdateStatus(ctx context.Context, periodRecordingID uint64,
 	}
 
 	args = append(args, periodRecordingID)
-	res, err := r.db.ExecContext(ctx, "UPDATE period_recordings SET "+strings.Join(set, ", ")+" WHERE id = ?", args...)
+	res, err := r.db.ExecContext(ctx, "UPDATE period_recordings SET "+strings.Join(set, ", ")+" WHERE id = ? AND auto_schedule_id IS NULL", args...)
 	if err != nil {
 		return false, err
 	}
@@ -200,6 +221,22 @@ func (r *Repository) UpdateStatus(ctx context.Context, periodRecordingID uint64,
 type rowScanner interface {
 	Scan(dest ...any) error
 }
+
+const periodRecordingColumns = `
+  p.id, p.dvr_id, p.camera_id, p.user_id, p.start_time, p.end_time, p.release_at, p.status, p.status_message,
+  COALESCE(d.condominium_id, 0) AS condominium_id,
+  p.replay_session_id, p.created_at, p.updated_at,
+  r.id, r.dvr_id, r.camera_id, COALESCE(r.status, ''), COALESCE(r.conversion_status, ''),
+  COALESCE(r.mp4_file_path, ''), COALESCE(r.mp4_file_size, 0), COALESCE(r.mp4_duration_seconds, 0),
+  COALESCE(r.conversion_error, ''), COALESCE(r.original_deleted, 0), COALESCE(r.capture_generation, 0),
+  COALESCE(r.period_run_unstarted_for_id, 0),
+  EXISTS(SELECT 1 FROM system_alerts a WHERE a.resource_type = 'replay' AND a.resource_id = r.id
+    AND a.alert_type IN ('MEDIA_MISSING', 'STORAGE_WARNING') AND a.resolved = 0)
+`
+
+const periodRecordingReplayJoin = `LEFT JOIN replay_sessions r
+  ON r.id = p.replay_session_id AND r.dvr_id = p.dvr_id AND r.camera_id = p.camera_id
+`
 
 func scanNullString(ns sql.NullString) string {
 	if ns.Valid {
@@ -223,6 +260,19 @@ func scanPeriodRecording(r rowScanner) (media.PeriodRecording, error) {
 		replaySessionID sql.NullInt64
 		createdAt       sql.NullTime
 		updatedAt       sql.NullTime
+		replayDBID      sql.NullInt64
+		replayDvrID     sql.NullInt64
+		replayCameraID  sql.NullInt64
+		replayStatus    string
+		conversion      string
+		mp4FilePath     string
+		mp4FileSize     int64
+		mp4Duration     float64
+		conversionError string
+		originalDeleted bool
+		captureGen      uint64
+		unstartedForID  uint64
+		hasOpenAlert    bool
 	)
 
 	err := r.Scan(
@@ -239,6 +289,19 @@ func scanPeriodRecording(r rowScanner) (media.PeriodRecording, error) {
 		&replaySessionID,
 		&createdAt,
 		&updatedAt,
+		&replayDBID,
+		&replayDvrID,
+		&replayCameraID,
+		&replayStatus,
+		&conversion,
+		&mp4FilePath,
+		&mp4FileSize,
+		&mp4Duration,
+		&conversionError,
+		&originalDeleted,
+		&captureGen,
+		&unstartedForID,
+		&hasOpenAlert,
 	)
 	if err != nil {
 		return media.PeriodRecording{}, err
@@ -267,7 +330,29 @@ func scanPeriodRecording(r rowScanner) (media.PeriodRecording, error) {
 	if updatedAt.Valid {
 		out.UpdatedAt = updatedAt.Time
 	}
+	out.MediaState = media.DerivePeriodRecordingMediaState(out, media.PeriodRecordingMediaEvidence{
+		Found:                    replayDBID.Valid,
+		DvrID:                    nullInt64Uint64(replayDvrID),
+		CameraID:                 nullInt64Uint64(replayCameraID),
+		Status:                   replayStatus,
+		ConversionStatus:         conversion,
+		MP4FilePath:              mp4FilePath,
+		MP4FileSize:              mp4FileSize,
+		MP4DurationSeconds:       mp4Duration,
+		ConversionError:          conversionError,
+		OriginalDeleted:          originalDeleted,
+		CaptureGeneration:        captureGen,
+		PeriodRunUnstartedForID:  unstartedForID,
+		HasOpenMediaStorageAlert: hasOpenAlert,
+	})
 	return out, nil
+}
+
+func nullInt64Uint64(value sql.NullInt64) uint64 {
+	if !value.Valid || value.Int64 < 0 {
+		return 0
+	}
+	return uint64(value.Int64)
 }
 
 func collectPeriodRecordings(rows interface {

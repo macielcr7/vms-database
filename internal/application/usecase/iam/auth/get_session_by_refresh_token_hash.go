@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	portstime "github.com/macielcr7/vms-database/internal/application/port/time"
 	domainiam "github.com/macielcr7/vms-database/internal/domain/entity/iam"
 	portsiam "github.com/macielcr7/vms-database/internal/domain/repository/iam"
-	portstime "github.com/macielcr7/vms-database/internal/application/port/time"
 )
 
 type GetSessionByRefreshTokenHashInput struct {
@@ -37,7 +37,7 @@ func (uc GetSessionByRefreshTokenHashUseCase) Execute(ctx context.Context, in Ge
 	}
 
 	now := uc.Clock.Now()
-	if !sess.IsActive || sess.ExpiresAt.Before(now) {
+	if !sess.IsActive || !sess.ExpiresAt.After(now) {
 		return domainiam.UserSession{}, ErrNotFound
 	}
 

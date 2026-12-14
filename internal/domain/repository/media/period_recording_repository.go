@@ -9,12 +9,14 @@ import (
 )
 
 type PeriodRecordingCreateParams struct {
-	DvrID     uint64
-	CameraID  uint64
-	UserID    uint64
-	StartTime time.Time
-	EndTime   time.Time
-	ReleaseAt time.Time
+	Assisted      bool
+	CondominiumID uint64
+	DvrID         uint64
+	CameraID      uint64
+	UserID        uint64
+	StartTime     time.Time
+	EndTime       time.Time
+	ReleaseAt     time.Time
 }
 
 type PeriodRecordingUpdateStatusPatch struct {
@@ -24,12 +26,13 @@ type PeriodRecordingUpdateStatusPatch struct {
 }
 
 type PeriodRecordingListFilter struct {
-	DvrID          uint64
-	CameraID       uint64
-	UserID         uint64
-	CondominiumID  uint64
-	Status         string
-	Query          string
+	Window        *TimeWindow
+	DvrID         uint64
+	CameraID      uint64
+	UserID        uint64
+	CondominiumID uint64
+	Status        string
+	Query         string
 }
 
 type PeriodRecordingRepository interface {

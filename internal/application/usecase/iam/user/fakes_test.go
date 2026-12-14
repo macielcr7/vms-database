@@ -42,4 +42,7 @@ func (fakeUserRepo) Delete(ctx context.Context, userID uint64) (bool, error) { r
 func (fakeUserRepo) GetAuthByUsernameOrEmail(ctx context.Context, usernameOrEmail string) (domainiam.UserAuth, error) {
 	return domainiam.UserAuth{}, nil
 }
+func (fakeUserRepo) GetPasswordHashForSession(context.Context, uint64, uint64) (string, error) {
+	return "hash", nil
+}
 func (fakeUserRepo) TouchLastLogin(ctx context.Context, userID uint64) error { return nil }

@@ -7,6 +7,7 @@ type UserAuth struct {
 	RoleID              uint64
 	CondominiumID       uint64
 	PasswordHash        string
+	AuthGeneration      uint64
 	Status              EntityStatus
 	ForcePasswordChange bool
 }

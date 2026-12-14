@@ -23,15 +23,16 @@ func TestRepository_GetByID_AllowsNullCondominiumID(t *testing.T) {
 	expiresAt := time.Date(2026, time.April, 25, 13, 40, 0, 0, time.UTC)
 
 	mock.ExpectQuery(regexp.QuoteMeta(`
-SELECT s.id, s.user_id, u.role_id, COALESCE(u.condominium_id, 0) AS condominium_id, s.refresh_token_hash, s.is_active, s.expires_at
+SELECT s.id, s.user_id, u.role_id, COALESCE(u.condominium_id, 0) AS condominium_id, s.refresh_token_hash,
+       s.is_active, s.expires_at, COALESCE(u.force_password_change, FALSE) AS force_password_change
 FROM user_sessions s
-JOIN users u ON u.id = s.user_id
+JOIN users u ON u.id = s.user_id AND u.status = 'active'
 WHERE s.id = ?
 LIMIT 1
 `)).
 		WithArgs(uint64(99)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"id", "user_id", "role_id", "condominium_id", "refresh_token_hash", "is_active", "expires_at",
+			"id", "user_id", "role_id", "condominium_id", "refresh_token_hash", "is_active", "expires_at", "force_password_change",
 		}).AddRow(
 			uint64(99),
 			uint64(7),
@@ -40,6 +41,7 @@ LIMIT 1
 			"refresh-hash",
 			sql.NullBool{Bool: true, Valid: true},
 			expiresAt,
+			true,
 		))
 
 	item, err := repo.GetByID(context.Background(), 99)
@@ -48,6 +50,18 @@ LIMIT 1
 	}
 	if item.CondominiumID != 0 {
 		t.Fatalf("condominium_id=%d want 0", item.CondominiumID)
+	}
+	if !item.ForcePasswordChange {
+		t.Fatal("missing current password policy")
+	}
+	mock.ExpectQuery(regexp.QuoteMeta(selectSession + "WHERE s.refresh_token_hash = ? LIMIT 1")).
+		WithArgs("refresh-hash").
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "user_id", "role_id", "condominium_id", "refresh_token_hash", "is_active", "expires_at", "force_password_change",
+		}).AddRow(99, 7, 4, 0, "refresh-hash", true, expiresAt, true))
+	refreshed, err := repo.GetByRefreshTokenHash(context.Background(), "refresh-hash")
+	if err != nil || refreshed != item {
+		t.Fatalf("refresh and access session policy differ, err=%v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("sql expectations: %v", err)

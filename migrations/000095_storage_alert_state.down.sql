@@ -1,0 +1,1 @@
+DROP TABLE system_storage_alert_state;

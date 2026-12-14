@@ -99,6 +99,11 @@ func (r *Repository) List(ctx context.Context, filter portsmedia.RecordingSchedu
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
+	if filter.Window != nil && len(items) > 0 {
+		if err := r.loadScheduleRuns(ctx, filter, items); err != nil {
+			return nil, 0, err
+		}
+	}
 	return items, total, nil
 }
 
@@ -241,6 +246,13 @@ func buildRecordingScheduleFilters(filter portsmedia.RecordingScheduleListFilter
 	if filter.CameraID != 0 {
 		conditions = append(conditions, column("camera_id")+" = ?")
 		args = append(args, filter.CameraID)
+	}
+	if filter.CondominiumID != 0 {
+		conditions = append(conditions, fmt.Sprintf(`EXISTS (
+			SELECT 1 FROM cameras c JOIN dvrs d ON d.id = c.dvr_id
+			WHERE c.id = %s AND d.id = %s AND d.condominium_id = ?
+		)`, column("camera_id"), column("dvr_id")))
+		args = append(args, filter.CondominiumID)
 	}
 	if status := strings.ToLower(strings.TrimSpace(filter.Status)); status != "" {
 		conditions = append(conditions, column("status")+" = ?")
@@ -430,10 +442,7 @@ func scanSchedule(scanner rowScanner) (domainmedia.RecordingSchedule, error) {
 }
 
 func sanitizeLimit(limit uint32) uint32 {
-	if limit == 0 {
-		return 100
-	}
-	return limit
+	return portscommon.NormalizeBatchLimit(limit, portscommon.MaxLegacyBatchLimit)
 }
 
 func nullUint64(value uint64, valid bool) sql.NullInt64 {

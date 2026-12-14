@@ -24,4 +24,9 @@ type DeviceHealthSnapshot struct {
 	StreamingEnabled        *bool
 	ContinuousStreamEnabled *bool
 	CapturedAt              time.Time
+	LastSignalAt            *time.Time
+	Quality                 *VideoQuality
+	Storage                 *DeviceStorage
+	VideoDegradationOpen    *bool
+	ConnectivityAlertOpen   *bool
 }

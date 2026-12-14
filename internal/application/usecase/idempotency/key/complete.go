@@ -9,10 +9,11 @@ import (
 )
 
 type CompleteInput struct {
-	Scope        string
-	Key          string
-	OwnerToken   string
-	ResponseJSON any
+	Scope          string
+	Key            string
+	OwnerToken     string
+	ResponseJSON   any
+	OutcomeUnknown bool
 }
 
 type CompleteUseCase struct {
@@ -32,5 +33,5 @@ func (uc CompleteUseCase) Execute(ctx context.Context, in CompleteInput) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
-	return uc.Repo.Complete(ctx, p.Scope, p.Key, p.OwnerToken, p.ResponseJSON)
+	return uc.Repo.Complete(ctx, p.Scope, p.Key, p.OwnerToken, p.ResponseJSON, in.OutcomeUnknown)
 }

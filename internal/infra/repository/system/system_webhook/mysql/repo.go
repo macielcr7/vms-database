@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -24,8 +25,8 @@ func New(db *mysqldb.DB) *Repository {
 	return &Repository{db: db.WithRepository("system_webhook")}
 }
 
-func (r *Repository) ListWebhookEndpoints(ctx context.Context, filter portssystem.ListWebhookEndpointsFilter) ([]domainsystem.WebhookEndpoint, error) {
-	query := `
+// The endpoint summary reports the last recorded delivery by ID across the full history.
+const webhookEndpointSummaryQuery = `
 SELECT
   e.id, e.name, e.description, e.url, e.status, e.bearer_token, e.secret, e.timeout_seconds, e.retry_max_attempts, e.retry_backoff_seconds, e.min_severity,
   COALESCE(stats.success_count_24h, 0), COALESCE(stats.failed_count_24h, 0),
@@ -35,22 +36,23 @@ FROM system_webhook_endpoints e
 LEFT JOIN (
   SELECT
     endpoint_id,
-    SUM(CASE WHEN status = 'success' AND attempted_at >= UTC_TIMESTAMP() - INTERVAL 1 DAY THEN 1 ELSE 0 END) AS success_count_24h,
-    SUM(CASE WHEN status = 'failed' AND attempted_at >= UTC_TIMESTAMP() - INTERVAL 1 DAY THEN 1 ELSE 0 END) AS failed_count_24h
+    SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success_count_24h,
+    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count_24h
   FROM system_webhook_deliveries
-  WHERE endpoint_id IS NOT NULL
+  WHERE %[1]s
+    AND attempted_at >= UTC_TIMESTAMP() - INTERVAL 1 DAY
   GROUP BY endpoint_id
 ) stats ON stats.endpoint_id = e.id
 LEFT JOIN (
-  SELECT d1.endpoint_id, d1.status, d1.attempted_at, d1.error_message
-  FROM system_webhook_deliveries d1
-  INNER JOIN (
-    SELECT endpoint_id, MAX(id) AS max_id
-    FROM system_webhook_deliveries
-    WHERE endpoint_id IS NOT NULL
-    GROUP BY endpoint_id
-  ) latest ON latest.endpoint_id = d1.endpoint_id AND latest.max_id = d1.id
-) last_delivery ON last_delivery.endpoint_id = e.id`
+  SELECT endpoint_id, MAX(id) AS max_id
+  FROM system_webhook_deliveries
+  WHERE %[1]s
+  GROUP BY endpoint_id
+) latest ON latest.endpoint_id = e.id
+LEFT JOIN system_webhook_deliveries last_delivery ON last_delivery.id = latest.max_id`
+
+func (r *Repository) ListWebhookEndpoints(ctx context.Context, filter portssystem.ListWebhookEndpointsFilter) ([]domainsystem.WebhookEndpoint, error) {
+	query := fmt.Sprintf(webhookEndpointSummaryQuery, "endpoint_id IS NOT NULL")
 	args := make([]any, 0, 1)
 	if filter.Status != nil {
 		query += ` WHERE e.status = ?`
@@ -331,34 +333,8 @@ type webhookEndpointRow struct {
 }
 
 func (r *Repository) getWebhookEndpoint(ctx context.Context, endpointID uint64) (domainsystem.WebhookEndpoint, error) {
-	row := r.db.QueryRowContext(ctx, `
-SELECT
-  e.id, e.name, e.description, e.url, e.status, e.bearer_token, e.secret, e.timeout_seconds, e.retry_max_attempts, e.retry_backoff_seconds, e.min_severity,
-  COALESCE(stats.success_count_24h, 0), COALESCE(stats.failed_count_24h, 0),
-  last_delivery.status, last_delivery.attempted_at, last_delivery.error_message,
-  e.created_at, e.updated_at
-FROM system_webhook_endpoints e
-LEFT JOIN (
-  SELECT
-    endpoint_id,
-    SUM(CASE WHEN status = 'success' AND attempted_at >= UTC_TIMESTAMP() - INTERVAL 1 DAY THEN 1 ELSE 0 END) AS success_count_24h,
-    SUM(CASE WHEN status = 'failed' AND attempted_at >= UTC_TIMESTAMP() - INTERVAL 1 DAY THEN 1 ELSE 0 END) AS failed_count_24h
-  FROM system_webhook_deliveries
-  WHERE endpoint_id IS NOT NULL
-  GROUP BY endpoint_id
-) stats ON stats.endpoint_id = e.id
-LEFT JOIN (
-  SELECT d1.endpoint_id, d1.status, d1.attempted_at, d1.error_message
-  FROM system_webhook_deliveries d1
-  INNER JOIN (
-    SELECT endpoint_id, MAX(id) AS max_id
-    FROM system_webhook_deliveries
-    WHERE endpoint_id IS NOT NULL
-    GROUP BY endpoint_id
-  ) latest ON latest.endpoint_id = d1.endpoint_id AND latest.max_id = d1.id
-) last_delivery ON last_delivery.endpoint_id = e.id
-WHERE e.id = ?
-`, endpointID)
+	query := fmt.Sprintf(webhookEndpointSummaryQuery, "endpoint_id = ?") + ` WHERE e.id = ?`
+	row := r.db.QueryRowContext(ctx, query, endpointID, endpointID, endpointID)
 	item, err := scanWebhookEndpointRow(row)
 	if err != nil {
 		return domainsystem.WebhookEndpoint{}, err

@@ -28,9 +28,13 @@ func (r *Repository) Acquire(ctx context.Context, scope, key, requestHash, owner
 
 	var out portsid.AcquireOutput
 	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+		// Take the exclusive lock in the original insert. A duplicate INSERT
+		// followed by FOR UPDATE would upgrade a shared lock and can deadlock.
+		// LAST_INSERT_ID(0) distinguishes a duplicate even with CLIENT_FOUND_ROWS.
+		insert, err := tx.ExecContext(ctx, `
 INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, owner_token, status, expires_at)
 VALUES (?, ?, ?, ?, 'started', ?)
+ON DUPLICATE KEY UPDATE id = id + LAST_INSERT_ID(0)
 `,
 			scope,
 			key,
@@ -38,7 +42,14 @@ VALUES (?, ?, ?, ?, 'started', ?)
 			ownerToken,
 			expiresAt,
 		)
-		if err == nil {
+		if err != nil {
+			return err
+		}
+		insertID, err := insert.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if insertID != 0 {
 			out.Result = portsid.AcquireResultAcquired
 			out.Record = idempotency.Key{
 				Scope:       scope,
@@ -50,23 +61,21 @@ VALUES (?, ?, ?, ?, 'started', ?)
 			}
 			return nil
 		}
-		if !(isDuplicateKeyErr(err) || mysqldb.IsDuplicateKeyErr(err)) {
-			return err
-		}
 
 		var (
-			rowScope        string
-			rowKey          string
-			rowRequestHash  sql.NullString
-			rowOwnerToken   sql.NullString
-			rowStatus       string
-			rowResponseJSON []byte
-			rowExpiresAt    time.Time
-			rowCreatedAt    sql.NullTime
+			rowScope              string
+			rowKey                string
+			rowRequestHash        sql.NullString
+			rowOwnerToken         sql.NullString
+			rowStatus             string
+			rowResponseJSON       []byte
+			rowExpiresAt          time.Time
+			rowCreatedAt          sql.NullTime
+			rowExecutionStartedAt sql.NullTime
 		)
 
 		err = tx.QueryRowContext(ctx, `
-SELECT scope, idempotency_key, request_hash, owner_token, status, response_json, expires_at, created_at
+SELECT scope, idempotency_key, request_hash, owner_token, status, response_json, expires_at, created_at, execution_started_at
 FROM idempotency_keys
 WHERE scope = ? AND idempotency_key = ?
 FOR UPDATE
@@ -79,6 +88,7 @@ FOR UPDATE
 			&rowResponseJSON,
 			&rowExpiresAt,
 			&rowCreatedAt,
+			&rowExecutionStartedAt,
 		)
 		if err != nil {
 			return err
@@ -101,7 +111,10 @@ FOR UPDATE
 			record.CreatedAt = rowCreatedAt.Time
 		}
 
-		if record.ExpiresAt.Before(now) {
+		now := time.Now().UTC()
+		expired := !record.ExpiresAt.After(now)
+		if expired && !rowExecutionStartedAt.Valid {
+			expiresAt := now.Add(time.Duration(ttlSeconds) * time.Second)
 			_, err := tx.ExecContext(ctx, `
 UPDATE idempotency_keys
 SET request_hash = ?, owner_token = ?, status = 'started', response_json = NULL, expires_at = ?, created_at = CURRENT_TIMESTAMP
@@ -135,6 +148,12 @@ WHERE scope = ? AND idempotency_key = ?
 			return nil
 		}
 
+		if expired {
+			out.Result = portsid.AcquireResultOutcomeUnknown
+			out.Record = record
+			return nil
+		}
+
 		if record.Status == "completed" {
 			out.Result = portsid.AcquireResultAlreadyCompleted
 			out.Record = record
@@ -157,18 +176,63 @@ WHERE scope = ? AND idempotency_key = ?
 	return out, nil
 }
 
-func (r *Repository) Complete(ctx context.Context, scope, key, ownerToken string, responseJSON any) (bool, error) {
+func (r *Repository) BeginExecution(ctx context.Context, scope, key, ownerToken string) (bool, error) {
+	res, err := r.db.ExecContext(ctx, `
+UPDATE idempotency_keys
+SET execution_started_at = UTC_TIMESTAMP(6)
+WHERE `+ownedStartedExecution+`
+  AND execution_started_at IS NULL AND expires_at > CURRENT_TIMESTAMP
+`, scope, key, ownerToken)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return affected > 0, err
+}
+
+const ownedStartedExecution = `scope = ? AND idempotency_key = ?
+  AND status = 'started' AND owner_token = ?`
+
+// RecordSecretIssuance commits a status-only receipt in the effect's transaction.
+func RecordSecretIssuance(ctx context.Context, tx *mysqldb.Tx, execution idempotency.ExecutionRef, status int) error {
+	response, err := json.Marshal(map[string]any{
+		"__http_status":                        status,
+		"__http_body_empty":                    true,
+		idempotency.ServiceAccountSecretIssued: true,
+	})
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `
+UPDATE idempotency_keys
+SET status = 'completed', response_json = ?, execution_started_at = NULL
+WHERE `+ownedStartedExecution+` AND execution_started_at IS NOT NULL
+`, json.RawMessage(response), execution.Scope, execution.Key, execution.OwnerToken)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return idempotency.ErrExecutionNotOwned
+	}
+	return nil
+}
+
+func (r *Repository) Complete(ctx context.Context, scope, key, ownerToken string, responseJSON any, outcomeUnknown bool) (bool, error) {
 	b, err := json.Marshal(responseJSON)
 	if err != nil {
 		return false, err
 	}
 	res, err := r.db.ExecContext(ctx, `
 UPDATE idempotency_keys
-SET status='completed', response_json = ?
+SET status='completed', response_json = ?, execution_started_at = IF(?, execution_started_at, NULL)
 WHERE scope = ? AND idempotency_key = ?
   AND status = 'started'
   AND (owner_token = ? OR owner_token IS NULL)
-`, json.RawMessage(b), scope, key, ownerToken)
+`, json.RawMessage(b), outcomeUnknown, scope, key, ownerToken)
 	if err != nil {
 		return false, err
 	}
@@ -189,7 +253,7 @@ func (r *Repository) Fail(ctx context.Context, scope, key, ownerToken, errorMess
 UPDATE idempotency_keys
 SET status='failed', response_json = ?
 WHERE scope = ? AND idempotency_key = ?
-  AND status = 'started'
+  AND status = 'started' AND execution_started_at IS NULL
   AND (owner_token = ? OR owner_token IS NULL)
 `, json.RawMessage(b), scope, key, ownerToken)
 	if err != nil {
@@ -213,7 +277,7 @@ func (r *Repository) Release(ctx context.Context, scope, key, ownerToken, errorM
 UPDATE idempotency_keys
 SET status='failed', response_json = ?, expires_at = ?
 WHERE scope = ? AND idempotency_key = ?
-  AND status = 'started'
+  AND status = 'started' AND execution_started_at IS NULL
   AND (owner_token = ? OR owner_token IS NULL)
 `, json.RawMessage(b), expiredAt, scope, key, ownerToken)
 	if err != nil {

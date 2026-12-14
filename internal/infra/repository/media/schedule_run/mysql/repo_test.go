@@ -37,7 +37,7 @@ func TestClaimAdoptsLegacyRecordingWithoutWaitingForLegacyTTL(t *testing.T) {
 	expectDatabaseTime(mock, now)
 	mock.ExpectExec("INSERT INTO recording_schedule_runs").
 		WithArgs(ref.ScheduleID, ref.ScheduledStart, testVersion("11:00:00"), ref.AttemptToken, now.Add(attemptLease),
-			uint64(81), nil, "legacy_recording", nil).
+			uint64(81), nil, "legacy_recording", nil, testOccurrenceEnd, 2, 1, 1, 2, 1, testOccurrenceEnd).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -76,6 +76,8 @@ func TestPrepareCommitsRecordingAndAssignmentTogether(t *testing.T) {
 	expectSchedule(mock, ref, "11:00:00")
 	expectRun(mock, ref, "owner", testOccurrence.Add(attemptLease), 0)
 	expectDatabaseTime(mock, now)
+	mock.ExpectQuery("SELECT id FROM cameras .*FOR UPDATE").WithArgs(2).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
+	mock.ExpectQuery("SELECT EXISTS.*FROM period_recordings").WillReturnRows(sqlmock.NewRows([]string{"blocked"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO recordings").
 		WithArgs(uint64(1), uint64(2), nil, "", "", 3570, now, testOccurrenceEnd, "scheduled", int64(42), int64(30)).
 		WillReturnResult(sqlmock.NewResult(81, 1))

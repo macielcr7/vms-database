@@ -3,7 +3,6 @@ package externalidentity
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	domainiam "github.com/macielcr7/vms-database/internal/domain/entity/iam"
 	portsiam "github.com/macielcr7/vms-database/internal/domain/repository/iam"
@@ -22,8 +21,8 @@ func (uc GetByProviderSubjectUseCase) Execute(ctx context.Context, in GetByProvi
 	if uc.Repo == nil {
 		return domainiam.ExternalIdentity{}, fmt.Errorf("%w: repo is required", ErrInvalidInput)
 	}
-	if in.IdentityProviderID == 0 || strings.TrimSpace(in.Subject) == "" {
+	if in.IdentityProviderID == 0 || in.Subject == "" {
 		return domainiam.ExternalIdentity{}, fmt.Errorf("%w: identity_provider_id and subject are required", ErrInvalidInput)
 	}
-	return uc.Repo.GetByProviderAndSubject(ctx, in.IdentityProviderID, strings.TrimSpace(in.Subject))
+	return uc.Repo.GetByProviderAndSubject(ctx, in.IdentityProviderID, in.Subject)
 }

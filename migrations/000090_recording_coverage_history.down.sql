@@ -1,0 +1,2 @@
+DROP TABLE recording_coverage_history;
+ALTER TABLE recording_schedule_runs DROP INDEX idx_schedule_coverage_start;

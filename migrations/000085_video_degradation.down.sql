@@ -1,0 +1,2 @@
+DROP INDEX idx_system_alerts_resource_type_open ON system_alerts;
+DROP TABLE IF EXISTS system_camera_video_alert_state;

@@ -67,3 +67,14 @@ func TestMapMediaRecordingSchedule_UsesEffectivePolicyFields(t *testing.T) {
 		t.Fatalf("effective retention=%v", out.EffectiveRetentionDays)
 	}
 }
+
+func TestMapMediaPeriodRecording_IncludesMediaState(t *testing.T) {
+	out := mapMediaPeriodRecording(media.PeriodRecording{
+		ID:         501,
+		Status:     "completed",
+		MediaState: media.MediaStateCaptureFailed,
+	})
+	if out.GetMediaState() != "capture_failed" {
+		t.Fatalf("media_state=%q want capture_failed", out.GetMediaState())
+	}
+}

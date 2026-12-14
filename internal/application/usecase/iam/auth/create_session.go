@@ -11,6 +11,7 @@ import (
 
 type CreateSessionInput struct {
 	UserID           uint64
+	AuthGeneration   uint64
 	RefreshTokenHash string
 	ExpiresAt        time.Time
 	IPAddress        string
@@ -34,5 +35,5 @@ func (uc CreateSessionUseCase) Execute(ctx context.Context, in CreateSessionInpu
 	if in.ExpiresAt.IsZero() {
 		return 0, fmt.Errorf("%w: expires_at is required", ErrInvalidInput)
 	}
-	return uc.Sessions.Create(ctx, in.UserID, in.RefreshTokenHash, in.ExpiresAt, in.IPAddress, in.UserAgent)
+	return uc.Sessions.Create(ctx, in.UserID, in.AuthGeneration, in.RefreshTokenHash, in.ExpiresAt, in.IPAddress, in.UserAgent)
 }

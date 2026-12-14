@@ -7,6 +7,7 @@ import (
 
 	portssecurity "github.com/macielcr7/vms-database/internal/application/port/security"
 	domainiam "github.com/macielcr7/vms-database/internal/domain/entity/iam"
+	"github.com/macielcr7/vms-database/internal/domain/entity/idempotency"
 	portsiam "github.com/macielcr7/vms-database/internal/domain/repository/iam"
 )
 
@@ -21,6 +22,7 @@ type UpdatePatch struct {
 type UpdateInput struct {
 	ServiceAccountID uint64
 	Patch            UpdatePatch
+	SecretIssuance   *idempotency.ExecutionRef
 }
 
 type UpdateUseCase struct {
@@ -69,5 +71,6 @@ func (uc UpdateUseCase) Execute(ctx context.Context, in UpdateInput) (domainiam.
 		Description:      dp.Description,
 		RoleID:           dp.RoleID,
 		Status:           dp.Status,
+		SecretIssuance:   in.SecretIssuance,
 	})
 }

@@ -1,6 +1,7 @@
 package media
 
 import (
+	"math"
 	"strings"
 	"time"
 
@@ -8,7 +9,13 @@ import (
 	"github.com/macielcr7/vms-database/internal/domain/entity/validation"
 )
 
+// CapturedDurationValid bounds milliseconds to a positive Go duration when present.
+func CapturedDurationValid(ms *uint64) bool {
+	return ms == nil || (*ms > 0 && *ms <= math.MaxInt64/uint64(time.Millisecond))
+}
+
 type Recording struct {
+	CapturedDurationMS     *uint64
 	ID                     uint64
 	CondominiumID          uint64
 	DvrID                  uint64
@@ -27,6 +34,7 @@ type Recording struct {
 	RetentionDays          uint32
 	ReplacementRecordingID uint64
 	RootRecordingID        uint64
+	ContinuationGeneration uint64
 	ConversionStatus       string
 	ConversionGeneration   uint64
 	ConversionStartedAt    time.Time
@@ -84,6 +92,7 @@ func (p RecordingCreateParams) Validate() error {
 }
 
 type RecordingUpdatePatch struct {
+	CapturedDurationMS           *uint64
 	FileSize                     *uint64
 	SourceFrameRate              *string
 	DurationSeconds              *uint32
@@ -158,6 +167,9 @@ func (p *RecordingUpdatePatch) Normalize() {
 func (p RecordingUpdatePatch) Validate() error {
 	fe := validation.FieldErrors{}
 
+	if p.CapturedDurationMS != nil && (p.Status == nil || *p.Status != "completed" || !CapturedDurationValid(p.CapturedDurationMS)) {
+		fe["captured_duration_ms"] = "invalid"
+	}
 	if p.SourceFrameRate != nil && len(*p.SourceFrameRate) > 64 {
 		fe["source_frame_rate"] = "invalid"
 	}

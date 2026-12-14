@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	usecaseserviceaccount "github.com/macielcr7/vms-database/internal/application/usecase/iam/serviceaccount"
+	domainid "github.com/macielcr7/vms-database/internal/domain/entity/idempotency"
 	portscommon "github.com/macielcr7/vms-database/internal/domain/repository/common"
 	portsiam "github.com/macielcr7/vms-database/internal/domain/repository/iam"
 	grpcshared "github.com/macielcr7/vms-database/internal/infra/api/grpc/shared"
@@ -74,6 +75,14 @@ func (h *IamHandler) GetServiceAccount(ctx context.Context, req *iampb.GetServic
 }
 
 func (h *IamHandler) CreateServiceAccount(ctx context.Context, req *iampb.CreateServiceAccountRequest) (*iampb.CreateServiceAccountResponse, error) {
+	item, err := h.createServiceAccount(ctx, req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &iampb.CreateServiceAccountResponse{ServiceAccount: item}, nil
+}
+
+func (h *IamHandler) createServiceAccount(ctx context.Context, req *iampb.CreateServiceAccountRequest, issuance *domainid.ExecutionRef) (*iampb.ServiceAccount, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
@@ -82,14 +91,18 @@ func (h *IamHandler) CreateServiceAccount(ctx context.Context, req *iampb.Create
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	item, err := h.ucCreateServiceAccount.Execute(ctx, usecaseserviceaccount.CreateInput{
-		ClientID:     req.GetClientId(),
-		ClientSecret: req.GetClientSecret(),
-		Name:         req.GetName(),
-		Description:  req.GetDescription(),
-		RoleID:       req.GetRoleId(),
-		Status:       statusStr,
+		ClientID:       req.GetClientId(),
+		ClientSecret:   req.GetClientSecret(),
+		Name:           req.GetName(),
+		Description:    req.GetDescription(),
+		RoleID:         req.GetRoleId(),
+		Status:         statusStr,
+		SecretIssuance: issuance,
 	})
 	if err != nil {
+		if errors.Is(err, domainid.ErrExecutionNotOwned) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		if errors.Is(err, portscommon.ErrConflict) {
 			return nil, status.Error(codes.AlreadyExists, "service account already exists")
 		}
@@ -98,7 +111,7 @@ func (h *IamHandler) CreateServiceAccount(ctx context.Context, req *iampb.Create
 		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return &iampb.CreateServiceAccountResponse{ServiceAccount: mapIAMServiceAccount(item)}, nil
+	return mapIAMServiceAccount(item), nil
 }
 
 func (h *IamHandler) UpdateServiceAccount(ctx context.Context, req *iampb.UpdateServiceAccountRequest) (*iampb.UpdateServiceAccountResponse, error) {
@@ -170,16 +183,28 @@ func (h *IamHandler) DeleteServiceAccount(ctx context.Context, req *iampb.Delete
 }
 
 func (h *IamHandler) RotateServiceAccountSecret(ctx context.Context, req *iampb.RotateServiceAccountSecretRequest) (*iampb.RotateServiceAccountSecretResponse, error) {
+	item, err := h.rotateServiceAccountSecret(ctx, req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &iampb.RotateServiceAccountSecretResponse{ServiceAccount: item}, nil
+}
+
+func (h *IamHandler) rotateServiceAccountSecret(ctx context.Context, req *iampb.RotateServiceAccountSecretRequest, issuance *domainid.ExecutionRef) (*iampb.ServiceAccount, error) {
 	if req == nil || req.ServiceAccountId == 0 {
 		return nil, status.Error(codes.InvalidArgument, "service_account_id is required")
 	}
 	item, err := h.ucUpdateServiceAccount.Execute(ctx, usecaseserviceaccount.UpdateInput{
 		ServiceAccountID: req.ServiceAccountId,
+		SecretIssuance:   issuance,
 		Patch: usecaseserviceaccount.UpdatePatch{
 			ClientSecret: func(value string) *string { return &value }(req.GetClientSecret()),
 		},
 	})
 	if err != nil {
+		if errors.Is(err, domainid.ErrExecutionNotOwned) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		if errors.Is(err, portscommon.ErrNotFound) {
 			return nil, status.Error(codes.NotFound, "service account not found")
 		}
@@ -188,5 +213,31 @@ func (h *IamHandler) RotateServiceAccountSecret(ctx context.Context, req *iampb.
 		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return &iampb.RotateServiceAccountSecretResponse{ServiceAccount: mapIAMServiceAccount(item)}, nil
+	return mapIAMServiceAccount(item), nil
+}
+
+func (h *IamHandler) IssueServiceAccountSecret(ctx context.Context, req *iampb.IssueServiceAccountSecretRequest) (*iampb.IssueServiceAccountSecretResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	ref, err := domainid.NewAcquireParams(domainid.AcquireParams{
+		Scope: req.GetScope(), Key: req.GetIdempotencyKey(), OwnerToken: req.GetOwnerToken(),
+	})
+	if err != nil {
+		return nil, grpcshared.InvalidArgument(err)
+	}
+	issuance := &domainid.ExecutionRef{Scope: ref.Scope, Key: ref.Key, OwnerToken: ref.OwnerToken}
+	var item *iampb.ServiceAccount
+	switch mutation := req.GetMutation().(type) {
+	case *iampb.IssueServiceAccountSecretRequest_Create:
+		item, err = h.createServiceAccount(ctx, mutation.Create, issuance)
+	case *iampb.IssueServiceAccountSecretRequest_Rotate:
+		item, err = h.rotateServiceAccountSecret(ctx, mutation.Rotate, issuance)
+	default:
+		return nil, status.Error(codes.InvalidArgument, "mutation is required")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &iampb.IssueServiceAccountSecretResponse{ServiceAccount: item}, nil
 }

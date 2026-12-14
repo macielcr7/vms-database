@@ -30,6 +30,7 @@ type IamHandler struct {
 	ucGetIdentityProvider          usecaseidentityprovider.GetByProviderKeyUseCase
 	ucListIdentityProviders        usecaseidentityprovider.ListUseCase
 	ucUpsertIdentityProvider       usecaseidentityprovider.UpsertUseCase
+	ucRecordProviderConnectionTest usecaseidentityprovider.RecordConnectionTestUseCase
 	ucListExternalIdentities       usecaseexternalidentity.ListUseCase
 	ucGetExternalIdentityByID      usecaseexternalidentity.GetByIDUseCase
 	ucGetExternalIdentityBySubject usecaseexternalidentity.GetByProviderSubjectUseCase
@@ -48,6 +49,7 @@ type IamHandler struct {
 	ucUpdatePermission             usecasepermission.UpdateUseCase
 	ucDeletePermission             usecasepermission.DeleteUseCase
 	ucListRolePermissions          usecaserolepermission.ListUseCase
+	ucListActiveRolePermissionKeys usecaserolepermission.ListActiveKeysUseCase
 	ucGetRolePermission            usecaserolepermission.GetUseCase
 	ucCreateRolePerm               usecaserolepermission.CreateUseCase
 	ucUpdateRolePerm               usecaserolepermission.UpdateUseCase
@@ -78,6 +80,7 @@ func NewIamHandler(
 		ucGetIdentityProvider:          usecaseidentityprovider.GetByProviderKeyUseCase{Repo: identityProvidersRepo},
 		ucListIdentityProviders:        usecaseidentityprovider.ListUseCase{Repo: identityProvidersRepo},
 		ucUpsertIdentityProvider:       usecaseidentityprovider.UpsertUseCase{Repo: identityProvidersRepo},
+		ucRecordProviderConnectionTest: usecaseidentityprovider.RecordConnectionTestUseCase{Repo: identityProvidersRepo},
 		ucListExternalIdentities:       usecaseexternalidentity.ListUseCase{Repo: externalIdentitiesRepo},
 		ucGetExternalIdentityByID:      usecaseexternalidentity.GetByIDUseCase{Repo: externalIdentitiesRepo},
 		ucGetExternalIdentityBySubject: usecaseexternalidentity.GetByProviderSubjectUseCase{Repo: externalIdentitiesRepo},
@@ -98,11 +101,12 @@ func NewIamHandler(
 		ucUpdatePermission: usecasepermission.UpdateUseCase{Repo: permsRepo},
 		ucDeletePermission: usecasepermission.DeleteUseCase{Repo: permsRepo},
 
-		ucListRolePermissions: usecaserolepermission.ListUseCase{Repo: rolePermRepo},
-		ucGetRolePermission:   usecaserolepermission.GetUseCase{Repo: rolePermRepo},
-		ucCreateRolePerm:      usecaserolepermission.CreateUseCase{Repo: rolePermRepo},
-		ucUpdateRolePerm:      usecaserolepermission.UpdateUseCase{Repo: rolePermRepo},
-		ucDeleteRolePerm:      usecaserolepermission.DeleteUseCase{Repo: rolePermRepo},
+		ucListRolePermissions:          usecaserolepermission.ListUseCase{Repo: rolePermRepo},
+		ucListActiveRolePermissionKeys: usecaserolepermission.ListActiveKeysUseCase{Repo: rolePermRepo},
+		ucGetRolePermission:            usecaserolepermission.GetUseCase{Repo: rolePermRepo},
+		ucCreateRolePerm:               usecaserolepermission.CreateUseCase{Repo: rolePermRepo},
+		ucUpdateRolePerm:               usecaserolepermission.UpdateUseCase{Repo: rolePermRepo},
+		ucDeleteRolePerm:               usecaserolepermission.DeleteUseCase{Repo: rolePermRepo},
 	}
 }
 

@@ -1,0 +1,9 @@
+ALTER TABLE recording_schedule_runs
+  DROP INDEX idx_schedule_coverage_due,
+  DROP COLUMN coverage_alert_id,
+  DROP COLUMN coverage_check_at,
+  DROP COLUMN coverage_condominium_id,
+  DROP COLUMN coverage_channel,
+  DROP COLUMN coverage_dvr_id,
+  DROP COLUMN coverage_camera_id,
+  DROP COLUMN scheduled_end;

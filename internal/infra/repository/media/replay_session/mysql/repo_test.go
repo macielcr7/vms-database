@@ -24,6 +24,8 @@ func TestRepository_Create_FailsWhenCreatedAtLookupReturnsZero(t *testing.T) {
 	end := start.Add(5 * time.Minute)
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT id FROM cameras .*FOR UPDATE").WithArgs(2).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
+	mock.ExpectQuery("SELECT EXISTS.*FROM period_recordings").WillReturnRows(sqlmock.NewRows([]string{"blocked"}).AddRow(false))
 	mock.ExpectExec(regexp.QuoteMeta(`
 INSERT INTO replay_sessions (
   camera_id, dvr_id, user_id, start_time, end_time, status, file_name, file_path, file_size, conversion_status
@@ -95,7 +97,7 @@ func TestRepository_Update_LeavesTerminalCaptureUnchangedAfterStart(t *testing.T
 	defer closeDB()
 
 	status := "downloading"
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE replay_sessions SET status = ? WHERE id = ? AND retention_attempt = 0 AND (status IS NULL OR status IN ('pending', 'downloading'))")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE replay_sessions SET status = ? WHERE id = ? AND retention_attempt = 0 AND (status IS NULL OR status IN ('pending', 'downloading')) AND capture_generation = 0")).
 		WithArgs(status, uint64(24)).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM replay_sessions WHERE id = ?")).
@@ -116,7 +118,7 @@ func TestRepository_UpdateLateFailureKeepsCompletedCapture(t *testing.T) {
 	defer closeDB()
 
 	status := "failed"
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE replay_sessions SET status = ? WHERE id = ? AND retention_attempt = 0 AND (status IS NULL OR status IN ('pending', 'downloading', 'failed'))")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE replay_sessions SET status = ? WHERE id = ? AND retention_attempt = 0 AND (status IS NULL OR status IN ('pending', 'downloading', 'failed')) AND capture_generation = 0")).
 		WithArgs(status, uint64(24)).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM replay_sessions WHERE id = ?")).

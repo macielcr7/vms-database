@@ -23,6 +23,10 @@ func (f fakeActivityLogRepo) ListUserActivityLogs(ctx context.Context, filter po
 	return nil, 0, nil
 }
 
+func (f fakeActivityLogRepo) ListUserActivityLogsPage(context.Context, portsiam.UserActivityLogListFilter, *portsiam.UserActivityLogCursor, int) ([]portsiam.UserActivityLog, error) {
+	return nil, nil
+}
+
 func TestCreateUserActivityLogUseCase_Execute_requiresAction(t *testing.T) {
 	uc := CreateUserActivityLogUseCase{Repo: fakeActivityLogRepo{}}
 	_, err := uc.Execute(context.Background(), CreateUserActivityLogInput{ResourceType: "auth"})

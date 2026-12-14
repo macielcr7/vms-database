@@ -33,6 +33,7 @@ type UserUpdatePatch struct {
 	Username            *string
 	Email               *string
 	PasswordHash        *string
+	PasswordSessionID   uint64
 	InvalidateSessions  bool
 	FullName            *string
 	RoleID              *uint64
@@ -52,5 +53,6 @@ type UserRepository interface {
 	Delete(ctx context.Context, userID uint64) (bool, error)
 
 	GetAuthByUsernameOrEmail(ctx context.Context, usernameOrEmail string) (domainiam.UserAuth, error)
+	GetPasswordHashForSession(ctx context.Context, userID, sessionID uint64) (string, error)
 	TouchLastLogin(ctx context.Context, userID uint64) error
 }

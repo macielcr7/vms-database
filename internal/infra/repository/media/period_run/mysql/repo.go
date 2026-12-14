@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	domainsystem "github.com/macielcr7/vms-database/internal/domain/entity/system"
 	portsmedia "github.com/macielcr7/vms-database/internal/domain/repository/media"
 	mysqldb "github.com/macielcr7/vms-database/internal/infra/database/mysql"
 )
@@ -66,10 +67,11 @@ func (r *Repository) ClaimPeriodRun(ctx context.Context, id uint64, owner string
 	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
 		var userID, replayID, unstartedID sql.NullInt64
 		var leaseUntil sql.NullTime
+		var assisted bool
 		if err := tx.QueryRowContext(ctx, `SELECT id, dvr_id, camera_id, user_id, start_time, end_time,
-release_at, status, replay_session_id, run_lease_expires_at FROM period_recordings WHERE id = ? FOR UPDATE`, id).
+release_at, status, replay_session_id, run_lease_expires_at, COALESCE(assisted_recovery,0) FROM period_recordings WHERE id = ? FOR UPDATE`, id).
 			Scan(&out.ID, &out.DvrID, &out.CameraID, &userID, &out.StartTime, &out.EndTime,
-				&out.ReleaseAt, &out.PeriodStatus, &replayID, &leaseUntil); err != nil {
+				&out.ReleaseAt, &out.PeriodStatus, &replayID, &leaseUntil, &assisted); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				out.PeriodStatus = "missing"
 				return nil
@@ -89,6 +91,42 @@ release_at, status, replay_session_id, run_lease_expires_at FROM period_recordin
 			return nil
 		}
 
+		hold := func(reason string) error {
+			// Keep the existing replay intact. A late callback may still finish it.
+			_, err := tx.ExecContext(ctx, `UPDATE period_recordings SET status='failed', status_message=?,
+run_owner_token=NULL,run_lease_expires_at=NULL WHERE id=?`, reason, id)
+			out.PeriodStatus = "failed"
+			if err == nil && reason == recoveryStorageUnavailable {
+				err = persistStorageRecoveryReason(ctx, tx, id)
+			}
+			return err
+		}
+		var denied string
+		if assisted {
+			channel, reason, err := recoveryAuthorization(ctx, tx, id, true)
+			if err != nil {
+				return err
+			}
+			out.AutoRecoveryChannel, denied = channel, reason
+			if denied != "" && !replayID.Valid {
+				return hold(denied)
+			}
+		}
+		if assisted && !replayID.Valid {
+			if out.PeriodStatus == "processing" {
+				return hold("engine_attempt_uncertain: missing_replay")
+			}
+			var covered bool
+			if err := tx.QueryRowContext(ctx, `SELECT
+EXISTS(SELECT 1 FROM recordings WHERE camera_id=? AND start_time<? AND (end_time>? OR end_time IS NULL)) OR
+EXISTS(SELECT 1 FROM replay_sessions WHERE camera_id=? AND start_time<? AND (end_time>? OR end_time IS NULL))`,
+				out.CameraID, out.EndTime, out.StartTime, out.CameraID, out.EndTime, out.StartTime).Scan(&covered); err != nil {
+				return err
+			}
+			if covered {
+				return hold("timeline_coverage_changed")
+			}
+		}
 		if replayID.Valid && replayID.Int64 > 0 {
 			out.ReplaySessionID = uint64(replayID.Int64)
 		} else {
@@ -111,6 +149,17 @@ VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, 0, 'pending', ?)`, out.CameraID, o
 			return err
 		}
 		out.ReplayProvenUnstarted = unstartedID.Valid && unstartedID.Int64 > 0 && uint64(unstartedID.Int64) == out.ID && out.ReplayStatus == "pending"
+		if assisted && out.ReplayStatus == "pending" && !out.ReplayProvenUnstarted {
+			return hold("engine_attempt_uncertain: confirmation_required")
+		}
+		if denied != "" && out.ReplayProvenUnstarted {
+			if err := rejectUnstartedReplay(ctx, tx, out.ReplaySessionID, denied); err != nil {
+				return err
+			}
+			out.ReplayStatus = "failed"
+			out.ReplayProvenUnstarted = false
+			return hold(denied)
+		}
 		out.ReplayFilePath = strings.TrimSpace(replayPath.String)
 		if out.ReplayFilePath == "" && out.ReplayStatus == "pending" {
 			created = created.UTC()
@@ -132,6 +181,15 @@ run_lease_expires_at = TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6)) WHERE id = ?`,
 		return nil
 	})
 	return out, err
+}
+
+// Both rows are locked and the caller verified the unconsumed proof for
+// this period. An uncertain or active replay is never passed here.
+func rejectUnstartedReplay(ctx context.Context, tx *mysqldb.Tx, replayID uint64, reason string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE replay_sessions SET status='failed',conversion_status='skipped',
+ conversion_error=?,period_run_unstarted_for_id=IF(?,period_run_unstarted_for_id,NULL) WHERE id=?`,
+		reason, reason == recoveryStorageUnavailable, replayID)
+	return err
 }
 
 // errLeaseExpired causes a rollback if a claim expired while waiting for a replay lock.
@@ -175,12 +233,48 @@ FROM period_recordings WHERE id = ? FOR UPDATE`, id).Scan(&currentStatus, &repla
 			if failed || replayStatus != "pending" {
 				return nil
 			}
+			// Only a new dispatch may be fenced. Never rewrite the outcome of
+			// an attempt already sent, including an explicit capacity refusal.
+			_, denied, err := recoveryAuthorization(ctx, tx, id, unstartedID.Valid && uint64(unstartedID.Int64) == id)
+			if err != nil {
+				return err
+			}
+			if denied != "" {
+				if !unstartedID.Valid || uint64(unstartedID.Int64) != id {
+					return nil
+				}
+				if err := rejectUnstartedReplay(ctx, tx, expectedReplayID, denied); err != nil {
+					return err
+				}
+				_, err = tx.ExecContext(ctx, `UPDATE period_recordings SET status='failed',
+ status_message=?,run_owner_token=NULL,run_lease_expires_at=NULL WHERE id=?`, denied, id)
+				if err == nil && denied == recoveryStorageUnavailable {
+					err = persistStorageRecoveryReason(ctx, tx, id)
+				}
+				return err
+			}
+			if message == "engine_rejected_before_start: replay_capacity_reached" {
+				if unstartedID.Valid || conversionStatus != "pending" {
+					return nil
+				}
+				updated, err = deferCapacity(ctx, tx, id, expectedReplayID)
+				if err == nil && updated {
+					err = persistCoverageRecoveryReason(ctx, tx, id, domainsystem.CoverageRecoveryGlobalCapacity)
+				}
+				return err
+			}
 			// Clearing proof on the replay also protects other period requests that
 			// a legacy API may have linked to this same replay.
 			if _, err := tx.ExecContext(ctx, `UPDATE replay_sessions SET period_run_unstarted_for_id = NULL WHERE id = ?`, replayID.Int64); err != nil {
 				return err
 			}
-			res, err := tx.ExecContext(ctx, `UPDATE period_recordings SET status_message = ?
+			// Only the first durable dispatch mark consumes proof. Neither a
+			// transport error nor a repeat of the same mark is another attempt.
+			counter := ""
+			if message == "engine_attempt_uncertain: dispatching" && unstartedID.Valid && uint64(unstartedID.Int64) == id {
+				counter = ", auto_dispatches = IF(auto_schedule_id IS NULL,auto_dispatches,auto_dispatches+1)"
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE period_recordings SET status_message = ?`+counter+`
 WHERE id = ? AND status = 'processing' AND replay_session_id = ? AND run_owner_token = ? AND run_lease_expires_at > UTC_TIMESTAMP(6)`, message, id, expectedReplayID, owner)
 			if err != nil {
 				return err
@@ -197,6 +291,11 @@ WHERE id = ? AND status = 'processing' AND replay_session_id = ? AND run_owner_t
 				}
 				if !valid {
 					return errLeaseExpired
+				}
+			}
+			if strings.HasPrefix(message, "engine_attempt_uncertain:") {
+				if err := persistCoverageRecoveryReason(ctx, tx, id, domainsystem.CoverageRecoveryUncertain); err != nil {
+					return err
 				}
 			}
 			updated = true
@@ -222,7 +321,7 @@ WHERE id = ? AND status = 'processing' AND replay_session_id = ? AND run_owner_t
 				status, message = "failed", "replay_failed"
 			}
 			// A terminal Engine result must never be regressed by the Scheduler.
-			if _, err := tx.ExecContext(ctx, `UPDATE replay_sessions SET status = 'downloading', period_run_unstarted_for_id = NULL WHERE id = ? AND status = 'pending'`, replayID.Int64); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE replay_sessions SET status = 'downloading', period_run_unstarted_for_id = NULL WHERE id = ? AND status = 'pending' AND capture_generation = 0`, replayID.Int64); err != nil {
 				return err
 			}
 		}

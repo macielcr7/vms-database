@@ -59,6 +59,7 @@ func (h *Handler) ClaimPeriodRun(ctx context.Context, req *periodrunpb.ClaimPeri
 		DvrId: out.DvrID, CameraId: out.CameraID, UserId: out.UserID,
 		ReplaySessionId: out.ReplaySessionID, ReplayFilePath: out.ReplayFilePath, ReplayStatus: out.ReplayStatus,
 		ReplayProvenUnstarted: &out.ReplayProvenUnstarted,
+		AutoRecoveryChannel:   out.AutoRecoveryChannel,
 	}
 	if !out.StartTime.IsZero() {
 		response.StartTime = timestamppb.New(out.StartTime.UTC())

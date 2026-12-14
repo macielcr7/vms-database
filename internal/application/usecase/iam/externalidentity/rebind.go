@@ -11,6 +11,7 @@ import (
 type RebindInput struct {
 	ExternalIdentityID uint64
 	UserID             uint64
+	ExpectedUserID     uint64
 }
 
 type RebindUseCase struct {
@@ -24,5 +25,5 @@ func (uc RebindUseCase) Execute(ctx context.Context, in RebindInput) (domainiam.
 	if in.ExternalIdentityID == 0 || in.UserID == 0 {
 		return domainiam.ExternalIdentity{}, fmt.Errorf("%w: external_identity_id and user_id are required", ErrInvalidInput)
 	}
-	return uc.Repo.Rebind(ctx, in.ExternalIdentityID, in.UserID)
+	return uc.Repo.Rebind(ctx, in.ExternalIdentityID, in.UserID, in.ExpectedUserID)
 }

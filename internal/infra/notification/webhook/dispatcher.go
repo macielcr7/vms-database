@@ -170,6 +170,10 @@ func (d *Dispatcher) NotifyAlertOpened(_ context.Context, alert domainsystem.Ale
 	d.enqueue("opened", alert)
 }
 
+func (d *Dispatcher) NotifyAlertEscalated(_ context.Context, alert domainsystem.Alert) {
+	d.enqueue("escalated", alert)
+}
+
 func (d *Dispatcher) NotifyAlertAcknowledged(_ context.Context, alert domainsystem.Alert) {
 	d.enqueue("acknowledged", alert)
 }
@@ -218,7 +222,8 @@ func (d *Dispatcher) SendManagedAlertEvent(ctx context.Context, endpointID uint6
 	if endpointID == 0 {
 		return domainsystem.WebhookDelivery{}, fmt.Errorf("endpoint_id must be > 0")
 	}
-	if !isRetryableAlertWebhookEvent(webhookEvent) {
+	webhookEvent = strings.ToLower(strings.TrimSpace(webhookEvent))
+	if !domainsystem.IsAlertWebhookEvent(webhookEvent) {
 		return domainsystem.WebhookDelivery{}, fmt.Errorf("webhook_event is not retryable")
 	}
 
@@ -641,12 +646,14 @@ func stringPtr(value string) *string {
 
 func webhookEventName(action string) string {
 	switch strings.TrimSpace(strings.ToLower(action)) {
+	case "escalated":
+		return domainsystem.WebhookAlertEscalated
 	case "acknowledged":
-		return "system_alert.acknowledged"
+		return domainsystem.WebhookAlertAcknowledged
 	case "resolved":
-		return "system_alert.resolved"
+		return domainsystem.WebhookAlertResolved
 	default:
-		return "system_alert.opened"
+		return domainsystem.WebhookAlertOpened
 	}
 }
 
@@ -680,13 +687,4 @@ func marshalAlertPayload(eventName string, alert domainsystem.Alert) ([]byte, er
 			UpdatedAt:      alert.UpdatedAt,
 		},
 	})
-}
-
-func isRetryableAlertWebhookEvent(value string) bool {
-	switch strings.TrimSpace(strings.ToLower(value)) {
-	case "system_alert.opened", "system_alert.acknowledged", "system_alert.resolved":
-		return true
-	default:
-		return false
-	}
 }

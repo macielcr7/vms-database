@@ -37,6 +37,7 @@ type ReplaySessionUpdatePatch struct {
 }
 
 type ReplaySessionListFilter struct {
+	Window        *TimeWindow
 	DvrID         uint64
 	CameraID      uint64
 	CondominiumID uint64
@@ -44,10 +45,26 @@ type ReplaySessionListFilter struct {
 	Query         string
 }
 
+// ReplayCaptureUpdate describes a transition of one capture generation.
+type ReplayCaptureUpdate struct {
+	Generation      uint64
+	Status          string
+	SourceFrameRate string
+	Error           string
+}
+
+// ReplayCaptureResult distinguishes an applied transition, a duplicate, and a stale delivery.
+type ReplayCaptureResult struct {
+	Accepted bool
+	Changed  bool
+}
+
 type ReplaySessionRepository interface {
 	Create(ctx context.Context, p ReplaySessionCreateParams) (domainmedia.ReplaySession, error)
 	List(ctx context.Context, filter ReplaySessionListFilter, p portscommon.Pagination) ([]domainmedia.ReplaySession, uint64, error)
 	Get(ctx context.Context, replayID uint64) (domainmedia.ReplaySession, error)
+	ReserveRecovery(ctx context.Context, replayID, expectedGeneration uint64) (domainmedia.ReplaySession, bool, error)
+	UpdateCapture(ctx context.Context, replayID uint64, p ReplayCaptureUpdate) (ReplayCaptureResult, error)
 	Update(ctx context.Context, replayID uint64, patch ReplaySessionUpdatePatch) (bool, error)
 	ListPendingConversion(ctx context.Context, conversionStatuses []string, limit uint32) ([]domainmedia.ReplaySession, error)
 	ListExpired(ctx context.Context, createdBefore time.Time, statuses []string, conversionStatuses []string, limit uint32) ([]domainmedia.ReplaySession, error)
