@@ -53,7 +53,7 @@ func TestRepositoryListExpiredScansCondominiumID(t *testing.T) {
 			uint64(1),
 		))
 
-	items, err := repo.ListExpired(context.Background(), now, 25)
+	items, err := repo.ListExpired(context.Background(), now, 0, 25)
 	if err != nil {
 		t.Fatalf("ListExpired() err=%v", err)
 	}
@@ -62,6 +62,25 @@ func TestRepositoryListExpiredScansCondominiumID(t *testing.T) {
 	}
 	if items[0].CondominiumID != 1 {
 		t.Fatalf("CondominiumID=%d want 1", items[0].CondominiumID)
+	}
+}
+
+func TestRepositoryListExpiredScopesBeforeOrderingAndCapsLimit(t *testing.T) {
+	repo, mock, cleanup := newMockLiveStreamSessionRepository(t)
+	defer cleanup()
+	now := time.Now().UTC()
+	mock.ExpectQuery(`(?s)WHERE s\.expires_at <= \?\s+AND d\.condominium_id = \?\s+ORDER BY s\.updated_at ASC, s\.id ASC\s+LIMIT \?`).
+		WithArgs(now, uint64(1), uint32(500)).
+		WillReturnRows(liveSessionRow(7, 3, now.Add(-time.Minute)))
+	mock.ExpectQuery(`(?s)WHERE s\.expires_at <= \?\s+ORDER BY s\.updated_at ASC, s\.id ASC\s+LIMIT \?`).
+		WithArgs(now, uint32(100)).
+		WillReturnRows(liveSessionRow(7, 3, now.Add(-time.Minute)))
+
+	if _, err := repo.ListExpired(context.Background(), now, 1, 1_000_000); err != nil {
+		t.Fatalf("scoped list: %v", err)
+	}
+	if _, err := repo.ListExpired(context.Background(), now, 0, 0); err != nil {
+		t.Fatalf("default list: %v", err)
 	}
 }
 
@@ -77,8 +96,8 @@ func TestExpireUsesSecondPrecision(t *testing.T) {
 	mock.ExpectQuery(`(?s)SELECT.*FROM live_stream_sessions s.*WHERE s.id = \?`).WithArgs(uint64(7)).WillReturnRows(liveSessionRow(7, 3, now.Add(time.Minute)))
 	mock.ExpectBegin()
 	mock.ExpectQuery(`SELECT id FROM cameras WHERE id = \? FOR UPDATE`).WithArgs(uint64(3)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(uint64(3)))
-	mock.ExpectQuery(`(?s)SELECT.*FROM live_stream_sessions s.*WHERE s.id = \?.*FOR UPDATE`).WithArgs(uint64(7)).WillReturnRows(liveSessionRow(7, 3, now.Add(time.Minute)))
-	mock.ExpectExec(`UPDATE live_stream_sessions SET expires_at = LEAST\(expires_at, UTC_TIMESTAMP\(\)\), updated_at = UTC_TIMESTAMP\(\) WHERE id = \?`).WithArgs(uint64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`(?s)SELECT.*FROM live_stream_sessions s.*WHERE s.id = \?.*FOR UPDATE OF s`).WithArgs(uint64(7)).WillReturnRows(liveSessionRow(7, 3, now.Add(time.Minute)))
+	mock.ExpectExec(`UPDATE live_stream_sessions SET stopped_at = COALESCE\(stopped_at, UTC_TIMESTAMP\(\)\), expires_at = LEAST\(expires_at, UTC_TIMESTAMP\(\)\), updated_at = UTC_TIMESTAMP\(\) WHERE id = \?`).WithArgs(uint64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	out, err := repo.Expire(context.Background(), 7)
 	if err != nil || !out.Deleted {
@@ -93,7 +112,7 @@ func TestDeleteExpiredPreservesRenewedSession(t *testing.T) {
 	mock.ExpectQuery(`(?s)SELECT.*FROM live_stream_sessions s.*WHERE s.id = \?`).WithArgs(uint64(7)).WillReturnRows(liveSessionRow(7, 3, now.Add(-time.Minute)))
 	mock.ExpectBegin()
 	mock.ExpectQuery(`SELECT id FROM cameras WHERE id = \? FOR UPDATE`).WithArgs(uint64(3)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(uint64(3)))
-	mock.ExpectQuery(`(?s)SELECT.*FROM live_stream_sessions s.*WHERE s.id = \?.*FOR UPDATE`).WithArgs(uint64(7)).WillReturnRows(liveSessionRow(7, 3, now.Add(time.Minute)))
+	mock.ExpectQuery(`(?s)SELECT.*FROM live_stream_sessions s.*WHERE s.id = \?.*FOR UPDATE OF s`).WithArgs(uint64(7)).WillReturnRows(liveSessionRow(7, 3, now.Add(time.Minute)))
 	mock.ExpectExec(`DELETE FROM live_stream_sessions WHERE id = \? AND expires_at <= UTC_TIMESTAMP\(6\)`).WithArgs(uint64(7)).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 	out, err := repo.DeleteExpired(context.Background(), 7)

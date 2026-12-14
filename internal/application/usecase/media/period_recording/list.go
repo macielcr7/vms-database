@@ -28,6 +28,9 @@ func (uc ListUseCase) Execute(ctx context.Context, in ListInput) (ListOutput, er
 		return ListOutput{}, fmt.Errorf("%w: repo is required", ErrInvalidInput)
 	}
 
+	if !in.Filter.Window.ValidFor(in.Filter.CameraID) {
+		return ListOutput{}, fmt.Errorf("%w: invalid time window", ErrInvalidInput)
+	}
 	items, total, err := uc.Repo.List(ctx, in.Filter, in.Pagination)
 	if err != nil {
 		return ListOutput{}, err

@@ -13,6 +13,7 @@ import (
 	portsmedia "github.com/macielcr7/vms-database/internal/domain/repository/media"
 	mysqldb "github.com/macielcr7/vms-database/internal/infra/database/mysql"
 	maintenancemysql "github.com/macielcr7/vms-database/internal/infra/repository/media/maintenance/mysql"
+	periodmysql "github.com/macielcr7/vms-database/internal/infra/repository/media/period_recording/mysql"
 )
 
 type Repository struct {
@@ -29,6 +30,9 @@ func New(db *mysqldb.DB) *Repository {
 func (r *Repository) Create(ctx context.Context, p portsmedia.ReplaySessionCreateParams) (media.ReplaySession, error) {
 	var replayID uint64
 	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		if err := periodmysql.LockAndCheckAuto(ctx, tx, p.CameraID, p.StartTime, p.EndTime); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `
 INSERT INTO replay_sessions (
   camera_id, dvr_id, user_id, start_time, end_time, status, file_name, file_path, file_size, conversion_status
@@ -106,13 +110,12 @@ func (r *Repository) List(ctx context.Context, filter portsmedia.ReplaySessionLi
 	query := strings.TrimSpace(filter.Query)
 	queryLike := "%" + query + "%"
 
-	var totalI64 int64
-	err := r.db.QueryRowContext(ctx, `
-SELECT COUNT(*)
+	// Count and page must use exactly the same scope and interval.
+	selection := `
 FROM replay_sessions r
 JOIN dvrs d ON d.id = r.dvr_id
-WHERE (? = 0 OR dvr_id = ?)
-  AND (? = 0 OR camera_id = ?)
+WHERE (? = 0 OR r.dvr_id = ?)
+  AND (? = 0 OR r.camera_id = ?)
   AND (? = 0 OR d.condominium_id = ?)
   AND (? = '' OR r.status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
   AND (? = '' OR (
@@ -120,7 +123,18 @@ WHERE (? = 0 OR dvr_id = ?)
     OR r.file_path COLLATE utf8mb4_unicode_ci LIKE ?
     OR r.conversion_error COLLATE utf8mb4_unicode_ci LIKE ?
   ))
-`, filter.DvrID, filter.DvrID, filter.CameraID, filter.CameraID, filter.CondominiumID, filter.CondominiumID, status, status, query, queryLike, queryLike, queryLike).Scan(&totalI64)
+`
+	args := []any{
+		filter.DvrID, filter.DvrID, filter.CameraID, filter.CameraID, filter.CondominiumID, filter.CondominiumID,
+		status, status, query, queryLike, queryLike, queryLike,
+	}
+	if w := filter.Window; w != nil {
+		selection += ` AND r.start_time < ? AND (r.end_time > ? OR (r.end_time IS NULL AND r.status IN ('pending', 'downloading')))`
+		from, to := w.WholeSecondBounds()
+		args = append(args, to, from)
+	}
+	var totalI64 int64
+	err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) "+selection, args...).Scan(&totalI64)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -136,21 +150,11 @@ SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.start_time, r.end_time, r.status, r.file_name, r.file_path, r.file_size,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
-FROM replay_sessions r
-JOIN dvrs d ON d.id = r.dvr_id
-WHERE (? = 0 OR dvr_id = ?)
-  AND (? = 0 OR camera_id = ?)
-  AND (? = 0 OR d.condominium_id = ?)
-  AND (? = '' OR r.status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
-  AND (? = '' OR (
-    r.file_name COLLATE utf8mb4_unicode_ci LIKE ?
-    OR r.file_path COLLATE utf8mb4_unicode_ci LIKE ?
-    OR r.conversion_error COLLATE utf8mb4_unicode_ci LIKE ?
-  ))
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate, r.capture_generation
+%s
 ORDER BY %s
 LIMIT ? OFFSET ?
-`, orderBy), filter.DvrID, filter.DvrID, filter.CameraID, filter.CameraID, filter.CondominiumID, filter.CondominiumID, status, status, query, queryLike, queryLike, queryLike, limit, offset)
+`, selection, orderBy), append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -164,12 +168,16 @@ LIMIT ? OFFSET ?
 }
 
 func (r *Repository) Get(ctx context.Context, replayID uint64) (media.ReplaySession, error) {
-	row := r.db.QueryRowContext(ctx, `
+	return getReplaySession(ctx, r.db, replayID)
+}
+
+func getReplaySession(ctx context.Context, db mysqldb.DBTX, replayID uint64) (media.ReplaySession, error) {
+	row := db.QueryRowContext(ctx, `
 SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.start_time, r.end_time, r.status, r.file_name, r.file_path, r.file_size,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate, r.capture_generation
 FROM replay_sessions r
 JOIN dvrs d ON d.id = r.dvr_id
 WHERE r.id = ?
@@ -210,6 +218,17 @@ func (r *Repository) Update(ctx context.Context, replayID uint64, patch portsmed
 		if status == "failed" {
 			conditions = append(conditions, "(status IS NULL OR status IN ('pending', 'downloading', 'failed'))")
 		}
+		if status == "completed" {
+			conditions = append(conditions, "(status IS NULL OR status IN ('pending', 'downloading'))")
+		}
+		if status == "pending" {
+			// Recovery must reserve a generation before resetting capture state.
+			conditions = append(conditions, "1 = 0")
+			hasExpectation = true
+		}
+	}
+	if patch.Status != nil || patch.FileSize != nil || patch.SourceFrameRate != nil {
+		conditions = append(conditions, "capture_generation = 0")
 	}
 	if patch.ConversionStatus != nil {
 		switch *patch.ConversionStatus {
@@ -222,12 +241,7 @@ func (r *Repository) Update(ctx context.Context, replayID uint64, patch portsmed
 			}
 			hasExpectation = true
 		case "pending":
-			if patch.Status != nil && *patch.Status == "pending" {
-				set = append(set, "conversion_generation = conversion_generation + 1")
-				conditions = append(conditions, "status IN ('pending', 'failed')")
-			} else {
-				conditions = append(conditions, "conversion_status = 'pending'")
-			}
+			conditions = append(conditions, "conversion_status = 'pending'")
 			hasExpectation = true
 		case "converting":
 			set = append(set, "conversion_generation = conversion_generation + 1",
@@ -297,11 +311,8 @@ func (r *Repository) Update(ctx context.Context, replayID uint64, patch portsmed
 		args = append(args, derefBool(patch.OriginalDeleted))
 	}
 	if patch.Mp4FileName != nil || patch.Mp4FilePath != nil || patch.Mp4FileSize != nil || patch.Mp4DurationSeconds != nil || patch.ConversionStartedAt != nil || patch.ConversionCompletedAt != nil || patch.ConversionError != nil || patch.OriginalDeleted != nil {
-		resetCapture := patch.Status != nil && *patch.Status == "pending" && patch.ConversionStatus != nil && *patch.ConversionStatus == "pending"
 		captureFailure := patch.Status != nil && *patch.Status == "failed" && patch.ConversionStatus == nil && patch.ConversionError != nil && patch.Mp4FileName == nil && patch.Mp4FilePath == nil && patch.Mp4FileSize == nil && patch.Mp4DurationSeconds == nil && patch.ConversionStartedAt == nil && patch.ConversionCompletedAt == nil && patch.OriginalDeleted == nil
 		switch {
-		case resetCapture:
-			// The pending capture predicate above fences this recovery reset.
 		case captureFailure:
 			conditions = append(conditions, "conversion_status = 'pending'")
 		case patch.ExpectedConversionStatus == nil || patch.ExpectedConversionGeneration == nil:
@@ -361,7 +372,7 @@ func (r *Repository) ListPendingConversion(ctx context.Context, conversionStatus
 SELECT
   id, dvr_id, camera_id, user_id, start_time, end_time, status, file_name, file_path, file_size,
   0 AS condominium_id, conversion_status, conversion_generation, mp4_file_name, mp4_file_path, mp4_file_size, mp4_duration_seconds,
-  conversion_started_at, conversion_completed_at, conversion_error, original_deleted, created_at, updated_at, source_frame_rate
+  conversion_started_at, conversion_completed_at, conversion_error, original_deleted, created_at, updated_at, source_frame_rate, capture_generation
 FROM replay_sessions
 WHERE status = 'completed'
   AND conversion_status IN (` + placeholders(len(statuses)) + `)
@@ -391,16 +402,17 @@ func (r *Repository) ListExpired(ctx context.Context, createdBefore time.Time, s
 SELECT
   id, dvr_id, camera_id, user_id, start_time, end_time, status, file_name, file_path, file_size,
   0 AS condominium_id, conversion_status, conversion_generation, mp4_file_name, mp4_file_path, mp4_file_size, mp4_duration_seconds,
-  conversion_started_at, conversion_completed_at, conversion_error, original_deleted, created_at, updated_at, source_frame_rate
+  conversion_started_at, conversion_completed_at, conversion_error, original_deleted, created_at, updated_at, source_frame_rate, capture_generation
 FROM replay_sessions
 WHERE created_at < ?
   AND status IN (` + placeholders(len(replayStatuses)) + `)
   AND conversion_status IN (` + placeholders(len(convStatuses)) + `)
+  AND retention_attempt = 0 AND ` + maintenancemysql.RetentionAllowedSQL("replay_sessions") + `
 ORDER BY created_at ASC, id ASC
 LIMIT ?
 `
 
-	args := make([]any, 0, 2+len(replayStatuses)+len(convStatuses))
+	args := make([]any, 0, 3+len(replayStatuses)+len(convStatuses))
 	args = append(args, createdBefore.UTC())
 	for _, status := range replayStatuses {
 		args = append(args, status)
@@ -408,7 +420,7 @@ LIMIT ?
 	for _, status := range convStatuses {
 		args = append(args, status)
 	}
-	args = append(args, sanitizeLimit(limit))
+	args = append(args, string(portsmedia.MaintenanceReplay), sanitizeLimit(limit))
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -420,7 +432,8 @@ LIMIT ?
 }
 
 func (r *Repository) Delete(ctx context.Context, replayID uint64) (bool, error) {
-	res, err := r.db.ExecContext(ctx, `DELETE FROM replay_sessions WHERE id = ? AND retention_attempt = 0`, replayID)
+	res, err := r.db.ExecContext(ctx, `DELETE FROM replay_sessions WHERE id = ? AND retention_attempt = 0 AND `+
+		maintenancemysql.RetentionAllowedSQL("replay_sessions"), replayID, string(portsmedia.MaintenanceReplay))
 	if err != nil {
 		return false, err
 	}
@@ -449,7 +462,7 @@ func scanReplaySession(r rowScanner) (media.ReplaySession, error) {
 		cameraID              uint64
 		userID                sql.NullInt64
 		startTime             time.Time
-		endTime               time.Time
+		endTime               sql.NullTime
 		status                sql.NullString
 		fileName              sql.NullString
 		filePath              sql.NullString
@@ -468,6 +481,7 @@ func scanReplaySession(r rowScanner) (media.ReplaySession, error) {
 		createdAt             sql.NullTime
 		updatedAt             sql.NullTime
 		sourceFrameRate       string
+		captureGeneration     uint64
 	)
 
 	err := r.Scan(
@@ -495,6 +509,7 @@ func scanReplaySession(r rowScanner) (media.ReplaySession, error) {
 		&createdAt,
 		&updatedAt,
 		&sourceFrameRate,
+		&captureGeneration,
 	)
 	if err != nil {
 		return media.ReplaySession{}, err
@@ -506,13 +521,14 @@ func scanReplaySession(r rowScanner) (media.ReplaySession, error) {
 		DvrID:                dvrID,
 		CameraID:             cameraID,
 		StartTime:            startTime,
-		EndTime:              endTime,
+		EndTime:              endTime.Time,
 		Status:               "",
 		FileName:             scanNullString(fileName),
 		FilePath:             scanNullString(filePath),
 		SourceFrameRate:      sourceFrameRate,
 		ConversionStatus:     conversionStatus,
 		ConversionGeneration: conversionGeneration,
+		CaptureGeneration:    captureGeneration,
 		Mp4FileName:          scanNullString(mp4FileName),
 		Mp4FilePath:          scanNullString(mp4FilePath),
 	}
@@ -605,10 +621,7 @@ func sanitizeStatuses(values []string, defaults []string) []string {
 }
 
 func sanitizeLimit(limit uint32) uint32 {
-	if limit == 0 {
-		return 100
-	}
-	return limit
+	return portscommon.NormalizeBatchLimit(limit, portscommon.MaxLegacyBatchLimit)
 }
 
 func normalizePagination(p portscommon.Pagination) portscommon.Pagination {

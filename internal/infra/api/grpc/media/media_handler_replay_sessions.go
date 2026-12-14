@@ -35,6 +35,9 @@ func (h *MediaHandler) CreateReplaySession(ctx context.Context, req *mediapb.Cre
 		FilePath:  req.FilePath,
 	})
 	if err != nil {
+		if errors.Is(err, portscommon.ErrConflict) {
+			return nil, status.Error(codes.FailedPrecondition, "camera changed or period reserved")
+		}
 		if errors.Is(err, usecasereplay.ErrInvalidInput) {
 			return nil, grpcshared.InvalidArgument(err)
 		}
@@ -57,8 +60,13 @@ func (h *MediaHandler) ListReplaySessions(ctx context.Context, req *mediapb.List
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	window, err := mediaTimeWindow(req.GetFrom(), req.GetTo())
+	if err != nil {
+		return nil, err
+	}
 	out, err := h.ucListReplay.Execute(ctx, usecasereplay.ListInput{
 		Filter: portsmedia.ReplaySessionListFilter{
+			Window:        window,
 			DvrID:         req.GetDvrId(),
 			CameraID:      req.GetCameraId(),
 			CondominiumID: condominiumID,
@@ -85,20 +93,12 @@ func (h *MediaHandler) ListReplaySessions(ctx context.Context, req *mediapb.List
 		items = append(items, mapMediaReplaySession(item))
 	}
 
-	page := req.GetPage()
-	if page == 0 {
-		page = 1
-	}
-	perPage := req.GetPerPage()
-	if perPage == 0 {
-		perPage = 20
-	}
-
 	return &mediapb.ListReplaySessionsResponse{
-		Items:   items,
-		Page:    page,
-		PerPage: perPage,
-		Total:   out.Total,
+		Items:             items,
+		TimeWindowApplied: window != nil,
+		Page:              uint32(portscommon.NormalizePage(int(req.GetPage()))),
+		PerPage:           uint32(portscommon.NormalizePerPage(int(req.GetPerPage()))),
+		Total:             out.Total,
 	}, nil
 }
 
@@ -125,6 +125,44 @@ func (h *MediaHandler) GetReplaySession(ctx context.Context, req *mediapb.GetRep
 	}
 
 	return &mediapb.GetReplaySessionResponse{ReplaySession: mapMediaReplaySession(session)}, nil
+}
+
+func (h *MediaHandler) ReserveReplayRecovery(ctx context.Context, req *mediapb.ReserveReplayRecoveryRequest) (*mediapb.ReserveReplayRecoveryResponse, error) {
+	if _, err := h.GetReplaySession(ctx, &mediapb.GetReplaySessionRequest{Context: req.GetContext(), ReplaySessionId: req.GetReplaySessionId()}); err != nil {
+		return nil, err
+	}
+	session, reserved, err := h.ucGetReplay.Repo.ReserveRecovery(ctx, req.GetReplaySessionId(), req.GetExpectedCaptureGeneration())
+	if errors.Is(err, portscommon.ErrNotFound) {
+		return nil, status.Error(codes.NotFound, "replay session not found")
+	}
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &mediapb.ReserveReplayRecoveryResponse{ReplaySession: mapMediaReplaySession(session), Reserved: reserved}, nil
+}
+
+func (h *MediaHandler) UpdateReplayCapture(ctx context.Context, req *mediapb.UpdateReplayCaptureRequest) (*mediapb.UpdateReplayCaptureResponse, error) {
+	next, err := mapReplayStatusToDB(req.GetStatus())
+	if err != nil || (next != "downloading" && next != "completed" && next != "failed") {
+		return nil, status.Error(codes.InvalidArgument, "invalid replay capture status")
+	}
+	frameRate := strings.TrimSpace(req.GetSourceFrameRate())
+	if len(frameRate) > 64 {
+		return nil, status.Error(codes.InvalidArgument, "invalid source_frame_rate")
+	}
+	if _, err := h.GetReplaySession(ctx, &mediapb.GetReplaySessionRequest{Context: req.GetContext(), ReplaySessionId: req.GetReplaySessionId()}); err != nil {
+		return nil, err
+	}
+	result, err := h.ucGetReplay.Repo.UpdateCapture(ctx, req.GetReplaySessionId(), portsmedia.ReplayCaptureUpdate{
+		Generation: req.GetCaptureGeneration(), Status: next, SourceFrameRate: frameRate, Error: strings.TrimSpace(req.GetError()),
+	})
+	if errors.Is(err, portscommon.ErrNotFound) {
+		return nil, status.Error(codes.NotFound, "replay session not found")
+	}
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &mediapb.UpdateReplayCaptureResponse{Accepted: result.Accepted, Changed: result.Changed}, nil
 }
 
 func (h *MediaHandler) UpdateReplaySession(ctx context.Context, req *mediapb.UpdateReplaySessionRequest) (*mediapb.UpdateReplaySessionResponse, error) {
@@ -230,6 +268,7 @@ func (h *MediaHandler) UpdateReplaySession(ctx context.Context, req *mediapb.Upd
 	if !updated {
 		return nil, status.Error(codes.NotFound, "replay session not found")
 	}
+	h.recoverConversionAlert(ctx, "replay", req.ReplaySessionId, patch.OriginalDeleted, patch.ExpectedConversionStatus, patch.ExpectedConversionGeneration)
 	return &mediapb.UpdateReplaySessionResponse{Updated: true, Message: "ok"}, nil
 }
 

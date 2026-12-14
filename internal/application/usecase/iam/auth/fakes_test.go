@@ -38,11 +38,14 @@ func (fakeUserRepo) Delete(ctx context.Context, userID uint64) (bool, error) { r
 func (fakeUserRepo) GetAuthByUsernameOrEmail(ctx context.Context, usernameOrEmail string) (domainiam.UserAuth, error) {
 	return domainiam.UserAuth{ID: 1, RoleID: 2, PasswordHash: "hash", Status: domainiam.EntityStatusActive}, nil
 }
+func (fakeUserRepo) GetPasswordHashForSession(context.Context, uint64, uint64) (string, error) {
+	return "hash", nil
+}
 func (fakeUserRepo) TouchLastLogin(ctx context.Context, userID uint64) error { return nil }
 
 type fakeSessionRepo struct{}
 
-func (fakeSessionRepo) Create(ctx context.Context, userID uint64, refreshTokenHash string, expiresAt time.Time, ipAddress string, userAgent string) (uint64, error) {
+func (fakeSessionRepo) Create(ctx context.Context, userID, authGeneration uint64, refreshTokenHash string, expiresAt time.Time, ipAddress string, userAgent string) (uint64, error) {
 	return 1, nil
 }
 func (fakeSessionRepo) GetByID(ctx context.Context, sessionID uint64) (domainiam.UserSession, error) {

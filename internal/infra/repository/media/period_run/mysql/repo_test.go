@@ -23,8 +23,8 @@ func setup(t *testing.T) (*Repository, sqlmock.Sqlmock) {
 
 func expectPeriodLock(mock sqlmock.Sqlmock, now time.Time, state string, replay any, lease any) {
 	mock.ExpectQuery("SELECT id, dvr_id, camera_id, user_id").WithArgs(11).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "dvr_id", "camera_id", "user_id", "start_time", "end_time", "release_at", "status", "replay_session_id", "run_lease_expires_at"}).
-			AddRow(11, 5, 7, nil, now.Add(-time.Hour), now.Add(-time.Minute), now.Add(-time.Second), state, replay, lease))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "dvr_id", "camera_id", "user_id", "start_time", "end_time", "release_at", "status", "replay_session_id", "run_lease_expires_at", "assisted_recovery"}).
+			AddRow(11, 5, 7, nil, now.Add(-time.Hour), now.Add(-time.Minute), now.Add(-time.Second), state, replay, lease, false))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT UTC_TIMESTAMP(6)")).WillReturnRows(sqlmock.NewRows([]string{"now"}).AddRow(now))
 }
 
@@ -230,6 +230,7 @@ func TestMarkAttemptAndExpiredAfterReplayLock(t *testing.T) {
 			repo, mock := setup(t)
 			expectFinishLock(mock, now, now.Add(time.Minute), 33)
 			expectReplayLock(mock, "pending", "pending", 11)
+			mock.ExpectQuery("SELECT p.auto_schedule_id IS NULL").WithArgs(11).WillReturnRows(sqlmock.NewRows([]string{"manual", "channel", "dvr_id"}).AddRow(true, nil, 5))
 			mock.ExpectExec("UPDATE replay_sessions SET period_run_unstarted_for_id = NULL").WithArgs(33).WillReturnResult(sqlmock.NewResult(0, 1))
 			mock.ExpectExec("UPDATE period_recordings SET status_message = \\?.*run_lease_expires_at > UTC_TIMESTAMP\\(6\\)").
 				WithArgs("engine_attempt_uncertain: dispatching", 11, 33, "owner-1").WillReturnResult(sqlmock.NewResult(0, tc.rows))
@@ -238,6 +239,11 @@ func TestMarkAttemptAndExpiredAfterReplayLock(t *testing.T) {
 					WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(tc.valid))
 			}
 			if tc.ok {
+				coverageStart := now.Add(-time.Hour)
+				mock.ExpectQuery("SELECT s.schedule_id,s.scheduled_start").WithArgs(uint64(11)).
+					WillReturnRows(sqlmock.NewRows([]string{"schedule_id", "scheduled_start"}).AddRow(uint64(20), coverageStart))
+				mock.ExpectExec("UPDATE recording_schedule_runs").WithArgs("uncertain", uint64(20), coverageStart).
+					WillReturnResult(sqlmock.NewResult(0, 0))
 				mock.ExpectCommit()
 			} else {
 				mock.ExpectRollback()
@@ -331,9 +337,15 @@ func TestAliasAttemptClearsReplayProofForOriginalRequest(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"status", "replay_session_id", "run_owner_token", "run_lease_expires_at"}).AddRow("processing", 33, "alias-owner", now.Add(time.Minute)))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT UTC_TIMESTAMP(6)")).WillReturnRows(sqlmock.NewRows([]string{"now"}).AddRow(now))
 	expectReplayLock(mock, "pending", "pending", 11)
+	mock.ExpectQuery("SELECT p.auto_schedule_id IS NULL").WithArgs(12).WillReturnRows(sqlmock.NewRows([]string{"manual", "channel", "dvr_id"}).AddRow(true, nil, 5))
 	mock.ExpectExec("UPDATE replay_sessions SET period_run_unstarted_for_id = NULL").WithArgs(33).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("UPDATE period_recordings SET status_message = \\?.*run_lease_expires_at > UTC_TIMESTAMP\\(6\\)").
 		WithArgs("engine_attempt_uncertain: dispatching", 12, 33, "alias-owner").WillReturnResult(sqlmock.NewResult(0, 1))
+	coverageStart := now.Add(-time.Hour)
+	mock.ExpectQuery("SELECT s.schedule_id,s.scheduled_start").WithArgs(uint64(12)).
+		WillReturnRows(sqlmock.NewRows([]string{"schedule_id", "scheduled_start"}).AddRow(uint64(20), coverageStart))
+	mock.ExpectExec("UPDATE recording_schedule_runs").WithArgs("uncertain", uint64(20), coverageStart).
+		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 	updated, err := repo.FinishPeriodRun(context.Background(), 12, "alias-owner", 33, false, true, "engine_attempt_uncertain: dispatching")
 	if err != nil || !updated {

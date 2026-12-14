@@ -56,5 +56,5 @@ func (uc UpdateStreamStateUseCase) Execute(ctx context.Context, in UpdateStreamS
 		EffectiveStreamType: params.EffectiveStreamType,
 		Reason:              params.Reason,
 		SwitchedAt:          params.SwitchedAt,
-	}, now)
+	})
 }

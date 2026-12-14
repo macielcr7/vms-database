@@ -10,7 +10,8 @@ import (
 )
 
 type ListExpiredInput struct {
-	Limit uint32
+	CondominiumID uint64
+	Limit         uint32
 }
 
 type ListExpiredUseCase struct {
@@ -25,5 +26,5 @@ func (uc ListExpiredUseCase) Execute(ctx context.Context, in ListExpiredInput) (
 	if uc.Clock == nil {
 		return nil, fmt.Errorf("%w: clock is required", ErrInvalidInput)
 	}
-	return uc.Repo.ListExpired(ctx, uc.Clock.Now().UTC(), in.Limit)
+	return uc.Repo.ListExpired(ctx, uc.Clock.Now().UTC(), in.CondominiumID, in.Limit)
 }

@@ -7,16 +7,18 @@ import (
 
 	portssecurity "github.com/macielcr7/vms-database/internal/application/port/security"
 	domainiam "github.com/macielcr7/vms-database/internal/domain/entity/iam"
+	"github.com/macielcr7/vms-database/internal/domain/entity/idempotency"
 	portsiam "github.com/macielcr7/vms-database/internal/domain/repository/iam"
 )
 
 type CreateInput struct {
-	ClientID     string
-	ClientSecret string
-	Name         string
-	Description  string
-	RoleID       uint64
-	Status       string
+	ClientID       string
+	ClientSecret   string
+	Name           string
+	Description    string
+	RoleID         uint64
+	Status         string
+	SecretIssuance *idempotency.ExecutionRef
 }
 
 type CreateUseCase struct {
@@ -58,5 +60,6 @@ func (uc CreateUseCase) Execute(ctx context.Context, in CreateInput) (domainiam.
 		Description:      item.Description,
 		RoleID:           item.RoleID,
 		Status:           string(item.Status),
+		SecretIssuance:   in.SecretIssuance,
 	})
 }

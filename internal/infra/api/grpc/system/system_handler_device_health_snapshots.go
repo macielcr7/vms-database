@@ -57,13 +57,14 @@ func (h *SystemHandler) UpsertSystemDeviceHealthSnapshots(ctx context.Context, r
 	}
 	payload := make([]*systempb.SystemDeviceHealthSnapshot, 0, len(out))
 	for _, item := range out {
+		item.Storage = nil
 		payload = append(payload, deviceHealthSnapshotToProto(item))
 	}
 	return &systempb.UpsertSystemDeviceHealthSnapshotsResponse{Items: payload}, nil
 }
 
 func deviceHealthSnapshotToProto(item domainsystem.DeviceHealthSnapshot) *systempb.SystemDeviceHealthSnapshot {
-	return &systempb.SystemDeviceHealthSnapshot{
+	out := &systempb.SystemDeviceHealthSnapshot{
 		Id:                      item.ID,
 		ResourceType:            item.ResourceType,
 		ResourceId:              item.ResourceID,
@@ -80,5 +81,27 @@ func deviceHealthSnapshotToProto(item domainsystem.DeviceHealthSnapshot) *system
 		StreamingEnabled:        item.StreamingEnabled,
 		ContinuousStreamEnabled: item.ContinuousStreamEnabled,
 		CapturedAt:              timestamppb.New(item.CapturedAt),
+		VideoDegradationOpen:    item.VideoDegradationOpen,
+		ConnectivityAlertOpen:   item.ConnectivityAlertOpen,
 	}
+	if item.LastSignalAt != nil {
+		out.LastSignalAt = timestamppb.New(*item.LastSignalAt)
+	}
+	if q := item.Quality; q != nil {
+		out.Quality = &systempb.VideoQuality{
+			State: q.State, Profile: q.Profile, Mode: q.Mode, Fps: q.FPS,
+			BitrateKbps: q.BitrateKbps, DroppedPackets: q.DroppedPackets, WindowMs: q.WindowMS,
+			ObservedAt: timestamppb.New(q.ObservedAt),
+		}
+	}
+	if storage := item.Storage; item.ResourceType == "dvr" && storage != nil {
+		out.Storage = &systempb.DeviceStorage{
+			State: storage.State, DiskCount: storage.DiskCount, FailedDisks: storage.FailedDisks,
+			ObservedAt: timestamppb.New(storage.ObservedAt), LastConclusiveState: storage.LastConclusiveState, RecoveryBlocked: &storage.RecoveryBlocked,
+		}
+		if !storage.LastConclusiveObservedAt.IsZero() {
+			out.Storage.LastConclusiveObservedAt = timestamppb.New(storage.LastConclusiveObservedAt)
+		}
+	}
+	return out
 }

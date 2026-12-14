@@ -32,11 +32,19 @@ type UserActivityLog struct {
 }
 
 type UserActivityLogListFilter struct {
-	UserID uint64
-	Action string
+	UserID       uint64
+	Action       string
+	CreatedSince time.Time
+}
+
+// UserActivityLogCursor orders activity logs with the same creation timestamp by ID.
+type UserActivityLogCursor struct {
+	CreatedAt time.Time
+	LogID     uint64
 }
 
 type ActivityLogRepository interface {
 	CreateUserActivityLog(ctx context.Context, p UserActivityLogCreateParams) (uint64, error)
 	ListUserActivityLogs(ctx context.Context, filter UserActivityLogListFilter, p portscommon.Pagination) ([]UserActivityLog, uint64, error)
+	ListUserActivityLogsPage(ctx context.Context, filter UserActivityLogListFilter, before *UserActivityLogCursor, limit int) ([]UserActivityLog, error)
 }

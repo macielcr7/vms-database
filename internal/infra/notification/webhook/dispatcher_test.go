@@ -147,6 +147,41 @@ func (s *webhookRepoSpy) FinalizeWebhookDeliveryRetry(ctx context.Context, deliv
 	return domainsystem.WebhookDelivery{}, portscommon.ErrConflict
 }
 
+func TestDispatcher_EscalationPreservesIdentityAndSeverityFilter(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var got payload
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		if got.Event != "system_alert.escalated" || r.Header.Get("X-VMS-Event") != got.Event ||
+			got.Alert.ID != 42 || !got.Alert.Acknowledged || got.Alert.Resolved || got.Alert.Severity != domainsystem.AlertSeverityHigh ||
+			got.Alert.AlertType != domainsystem.VideoDegraded || got.Alert.Title != "Camera video degraded" {
+			t.Errorf("unexpected escalation payload: %+v", got)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	repo := &webhookRepoSpy{targets: []domainsystem.WebhookDispatchTarget{
+		{EndpointID: 1, Scope: domainsystem.WebhookDeliveryScopeManaged, URL: server.URL, MinSeverity: domainsystem.AlertSeverityCritical},
+		{EndpointID: 2, Scope: domainsystem.WebhookDeliveryScopeManaged, URL: server.URL, MinSeverity: domainsystem.AlertSeverityHigh},
+	}}
+	d, err := New(Config{Enabled: true, URL: server.URL, AlertWebhookMinSeverity: domainsystem.AlertSeverityCritical}, repo, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alert := domainsystem.Alert{ID: 42, AlertType: domainsystem.VideoDegraded, Title: "Camera video degraded", Severity: domainsystem.AlertSeverityHigh, Acknowledged: true}
+	d.NotifyAlertEscalated(t.Context(), alert)
+	if err := d.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 || len(repo.deliveries) != 1 || repo.deliveries[0].WebhookEvent != "system_alert.escalated" ||
+		repo.deliveries[0].EndpointID == nil || *repo.deliveries[0].EndpointID != 2 || repo.deliveries[0].AlertID != alert.ID {
+		t.Fatalf("unexpected deliveries: %+v", repo.deliveries)
+	}
+}
+
 func TestDispatcher_DeliversAlert(t *testing.T) {
 	var (
 		mu           sync.Mutex

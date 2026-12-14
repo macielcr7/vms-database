@@ -24,6 +24,8 @@ func TestRepository_Create_FailsWhenCreatedAtLookupFails(t *testing.T) {
 	end := start.Add(5 * time.Minute)
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT id FROM cameras .*FOR UPDATE").WithArgs(2).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
+	mock.ExpectQuery("SELECT EXISTS.*FROM period_recordings").WillReturnRows(sqlmock.NewRows([]string{"blocked"}).AddRow(false))
 	mock.ExpectExec(regexp.QuoteMeta(`
 INSERT INTO recordings (
   dvr_id, camera_id, user_id, file_name, file_path, file_size, duration, start_time, end_time,
@@ -123,7 +125,7 @@ func TestRepository_UpdateLateFailureKeepsCompletedCapture(t *testing.T) {
 	defer closeDB()
 
 	status := "failed"
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE recordings SET status = ? WHERE id = ? AND retention_attempt = 0 AND status IN ('pending', 'processing', 'failed')")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE recordings SET status = ? WHERE id = ? AND retention_attempt = 0 AND status IN ('pending', 'processing', 'failed') AND continuation_generation = 0")).
 		WithArgs(status, uint64(42)).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM recordings WHERE id = ?")).

@@ -49,6 +49,21 @@ func (h *IamHandler) ListRolePermissions(ctx context.Context, req *iampb.ListRol
 	return resp, nil
 }
 
+// ListActiveRolePermissionKeys returns a page of key names for a role's active permissions.
+func (h *IamHandler) ListActiveRolePermissionKeys(ctx context.Context, req *iampb.ListActiveRolePermissionKeysRequest) (*iampb.ListActiveRolePermissionKeysResponse, error) {
+	out, err := h.ucListActiveRolePermissionKeys.Execute(ctx, req.GetRoleId(), req.GetAfterPermissionId())
+	if err != nil {
+		if errors.Is(err, usecaserolepermission.ErrInvalidInput) {
+			return nil, grpcshared.InvalidArgument(err)
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &iampb.ListActiveRolePermissionKeysResponse{
+		PermissionKeys:        out.Keys,
+		NextAfterPermissionId: out.NextAfterPermissionID,
+	}, nil
+}
+
 func (h *IamHandler) GetRolePermission(ctx context.Context, req *iampb.GetRolePermissionRequest) (*iampb.GetRolePermissionResponse, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")

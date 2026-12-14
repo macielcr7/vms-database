@@ -124,7 +124,11 @@ func completedCleanupPending(table string) string {
 	return `conversion_status = 'completed'
 		AND (original_deleted = 0 OR original_deleted IS NULL)
 		AND TRIM(file_path) <> ''
-		AND NOT EXISTS (
+		AND ` + noActiveRepairSQL(table)
+}
+
+func noActiveRepairSQL(table string) string {
+	return `NOT EXISTS (
 			SELECT 1 FROM system_alerts AS repair
 			WHERE repair.resource_type = ? AND repair.resource_id = ` + table + `.id
 				AND repair.source = 'vms-convert'
@@ -134,6 +138,17 @@ func completedCleanupPending(table string) string {
 		)`
 }
 
+// RetentionAllowedSQL takes a trusted table name or alias and binds one media
+// kind. Convert publishes the MP4 before it records a repair alert or confirms
+// DAV cleanup. Never give retention the files between those two writes, even
+// for a zero-day policy. Legacy generation zero and already reserved removals
+// have no pending generation to finalize, but must still honor open repairs.
+func RetentionAllowedSQL(table string) string {
+	return `(` + table + `.conversion_status <> 'completed' OR (
+		(` + table + `.conversion_generation = 0 OR ` + table + `.original_deleted = 1 OR ` + table + `.retention_attempt > 0)
+		AND ` + noActiveRepairSQL(table) + `))`
+}
+
 func (r *Repository) ListRetentionCandidates(ctx context.Context, kind portsmedia.MaintenanceKind, defaultRetentionDays uint32, after portsmedia.RetentionCursor, limit uint32) (portsmedia.MaintenancePage[portsmedia.RetentionCandidate], error) {
 	var page portsmedia.MaintenancePage[portsmedia.RetentionCandidate]
 	table, err := mediaTable(kind)
@@ -141,6 +156,10 @@ func (r *Repository) ListRetentionCandidates(ctx context.Context, kind portsmedi
 		return page, err
 	}
 	scans := retentionScans(kind, defaultRetentionDays)
+	for i := range scans {
+		scans[i].where += " AND " + RetentionAllowedSQL(table)
+		scans[i].args = append(scans[i].args, string(kind))
+	}
 	if after.MediaID == 0 {
 		query, args := retentionBacklogQuery(table, kind, defaultRetentionDays, scans)
 		if err := r.db.QueryRowContext(ctx, query, args...).Scan(&page.OldestBacklogAgeSeconds); err != nil {
@@ -178,8 +197,8 @@ func (r *Repository) ReserveRetention(ctx context.Context, kind portsmedia.Maint
 	res, err := tx.ExecContext(ctx,
 		"UPDATE "+table+" SET retention_attempt = retention_attempt + 1, retention_lease_expires_at = TIMESTAMPADD(MINUTE, 1, CURRENT_TIMESTAMP(6))"+
 			" WHERE id = ? AND conversion_status = ? AND conversion_generation = ? AND retention_attempt = ?"+
-			" AND "+retentionAvailable+" AND "+retentionEligibility(kind),
-		observed.MediaID, observed.ConversionStatus, observed.ConversionGeneration, observed.Attempt, defaultRetentionDays)
+			" AND "+retentionAvailable+" AND "+retentionEligibility(kind)+" AND "+RetentionAllowedSQL(table),
+		observed.MediaID, observed.ConversionStatus, observed.ConversionGeneration, observed.Attempt, defaultRetentionDays, string(kind))
 	applied, err := affected(res, err)
 	if err != nil || !applied {
 		return portsmedia.RetentionReservation{}, err
@@ -202,7 +221,8 @@ func (r *Repository) FinishRetention(ctx context.Context, kind portsmedia.Mainte
 		return false, err
 	}
 	return affected(r.db.ExecContext(ctx, "DELETE FROM "+table+
-		" WHERE id = ? AND retention_attempt = ? AND retention_lease_expires_at > CURRENT_TIMESTAMP(6)", mediaID, attempt))
+		" WHERE id = ? AND retention_attempt = ? AND retention_lease_expires_at > CURRENT_TIMESTAMP(6) AND "+RetentionAllowedSQL(table),
+		mediaID, attempt, string(kind)))
 }
 
 func mediaTable(kind portsmedia.MaintenanceKind) (string, error) {

@@ -26,21 +26,59 @@ func (h *MediaHandler) CreatePeriodRecording(ctx context.Context, req *mediapb.C
 		return nil, err
 	}
 
+	condominiumID, err := grpcshared.ResolveCondominiumScope(req.GetContext(), 0)
+	if err != nil {
+		return nil, grpcshared.InvalidArgument(err)
+	}
 	item, err := h.ucCreatePeriod.Execute(ctx, usecaseperiodrecording.CreateInput{
-		DvrID:     req.GetDvrId(),
-		CameraID:  req.GetCameraId(),
-		UserID:    req.GetUserId(),
-		StartTime: grpcshared.FromTimestamp(req.GetStartTime()),
-		EndTime:   grpcshared.FromTimestamp(req.GetEndTime()),
-		ReleaseAt: grpcshared.FromTimestamp(req.GetReleaseAt()),
+		CondominiumID: condominiumID,
+		DvrID:         req.GetDvrId(),
+		CameraID:      req.GetCameraId(),
+		UserID:        req.GetUserId(),
+		StartTime:     grpcshared.FromTimestamp(req.GetStartTime()),
+		EndTime:       grpcshared.FromTimestamp(req.GetEndTime()),
+		ReleaseAt:     grpcshared.FromTimestamp(req.GetReleaseAt()),
 	})
 	if err != nil {
+		if errors.Is(err, portscommon.ErrConflict) {
+			return nil, status.Error(codes.FailedPrecondition, "camera changed or period reserved")
+		}
 		if errors.Is(err, usecaseperiodrecording.ErrInvalidInput) {
 			return nil, grpcshared.InvalidArgument(err)
 		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &mediapb.CreatePeriodRecordingResponse{PeriodRecording: mapMediaPeriodRecording(item)}, nil
+}
+
+// A distinct method fails closed against a database that predates the reservation guard.
+func (h *MediaHandler) CreateTimelineRecovery(ctx context.Context, req *mediapb.CreateTimelineRecoveryRequest) (*mediapb.CreateTimelineRecoveryResponse, error) {
+	if req == nil || !req.GetStartTime().IsValid() || !req.GetEndTime().IsValid() {
+		return nil, status.Error(codes.InvalidArgument, "invalid recovery timestamps")
+	}
+	if err := h.ensureDvrInScope(ctx, req.GetContext(), req.GetDvrId()); err != nil {
+		return nil, err
+	}
+	if err := h.ensureCameraInScope(ctx, req.GetContext(), req.GetCameraId()); err != nil {
+		return nil, err
+	}
+	scope, err := grpcshared.ResolveCondominiumScope(req.GetContext(), 0)
+	if err != nil {
+		return nil, grpcshared.InvalidArgument(err)
+	}
+	item, err := h.ucCreatePeriod.Execute(ctx, usecaseperiodrecording.CreateInput{
+		Assisted: true, CondominiumID: scope, DvrID: req.GetDvrId(), CameraID: req.GetCameraId(), UserID: req.GetUserId(),
+		StartTime: req.GetStartTime().AsTime(), EndTime: req.GetEndTime().AsTime(),
+	})
+	switch {
+	case errors.Is(err, portscommon.ErrConflict):
+		return nil, status.Error(codes.FailedPrecondition, "period no longer available for recovery")
+	case errors.Is(err, usecaseperiodrecording.ErrInvalidInput):
+		return nil, grpcshared.InvalidArgument(err)
+	case err != nil:
+		return nil, status.Error(codes.Internal, "recovery reservation failed")
+	}
+	return &mediapb.CreateTimelineRecoveryResponse{PeriodRecording: mapMediaPeriodRecording(item)}, nil
 }
 
 func (h *MediaHandler) ListPeriodRecordings(ctx context.Context, req *mediapb.ListPeriodRecordingsRequest) (*mediapb.ListPeriodRecordingsResponse, error) {
@@ -57,8 +95,13 @@ func (h *MediaHandler) ListPeriodRecordings(ctx context.Context, req *mediapb.Li
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	window, err := mediaTimeWindow(req.GetFrom(), req.GetTo())
+	if err != nil {
+		return nil, err
+	}
 	out, err := h.ucListPeriod.Execute(ctx, usecaseperiodrecording.ListInput{
 		Filter: portsmedia.PeriodRecordingListFilter{
+			Window:        window,
 			DvrID:         req.GetDvrId(),
 			CameraID:      req.GetCameraId(),
 			UserID:        req.GetUserId(),
@@ -96,10 +139,11 @@ func (h *MediaHandler) ListPeriodRecordings(ctx context.Context, req *mediapb.Li
 	}
 
 	return &mediapb.ListPeriodRecordingsResponse{
-		Items:   items,
-		Page:    page,
-		PerPage: perPage,
-		Total:   out.Total,
+		TimeWindowApplied: window != nil,
+		Items:             items,
+		Page:              page,
+		PerPage:           perPage,
+		Total:             out.Total,
 	}, nil
 }
 

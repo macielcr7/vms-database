@@ -22,7 +22,7 @@ func TestUpdateStreamStateUseCase_Execute_PersistsState(t *testing.T) {
 	called := false
 	uc := UpdateStreamStateUseCase{
 		Repo: fakeRepo{
-			updateStreamStateFn: func(_ context.Context, sessionID uint64, p portsmedia.LiveStreamSessionStreamStateParams, calledAt time.Time) (domainmedia.LiveStreamSession, error) {
+			updateStreamStateFn: func(_ context.Context, sessionID uint64, p portsmedia.LiveStreamSessionStreamStateParams) (domainmedia.LiveStreamSession, error) {
 				called = true
 				if sessionID != 44 {
 					t.Fatalf("sessionID=%d want 44", sessionID)
@@ -30,8 +30,8 @@ func TestUpdateStreamStateUseCase_Execute_PersistsState(t *testing.T) {
 				if p.RequestedStreamType != "main" || p.EffectiveStreamType != "sub" || p.Reason != "auto_player_oscillation" {
 					t.Fatalf("unexpected params: %+v", p)
 				}
-				if !p.SwitchedAt.Equal(now) || !calledAt.Equal(now) {
-					t.Fatalf("switched_at=%v called_at=%v want %v", p.SwitchedAt, calledAt, now)
+				if !p.SwitchedAt.Equal(now) {
+					t.Fatalf("switched_at=%v want %v", p.SwitchedAt, now)
 				}
 				return domainmedia.LiveStreamSession{ID: sessionID, RequestedStreamType: p.RequestedStreamType, EffectiveStreamType: p.EffectiveStreamType}, nil
 			},
@@ -61,15 +61,12 @@ func TestUpdateStreamStateUseCase_Execute_UsesProvidedSwitchedAt(t *testing.T) {
 	switchedAt := time.Date(2026, 5, 4, 11, 59, 30, 0, time.FixedZone("BRT", -3*60*60))
 	uc := UpdateStreamStateUseCase{
 		Repo: fakeRepo{
-			updateStreamStateFn: func(_ context.Context, sessionID uint64, p portsmedia.LiveStreamSessionStreamStateParams, calledAt time.Time) (domainmedia.LiveStreamSession, error) {
+			updateStreamStateFn: func(_ context.Context, sessionID uint64, p portsmedia.LiveStreamSessionStreamStateParams) (domainmedia.LiveStreamSession, error) {
 				if sessionID != 44 {
 					t.Fatalf("sessionID=%d want 44", sessionID)
 				}
 				if !p.SwitchedAt.Equal(switchedAt.UTC()) {
 					t.Fatalf("switched_at=%v want %v", p.SwitchedAt, switchedAt.UTC())
-				}
-				if !calledAt.Equal(now) {
-					t.Fatalf("called_at=%v want %v", calledAt, now)
 				}
 				return domainmedia.LiveStreamSession{ID: sessionID, StreamSwitchedAt: p.SwitchedAt}, nil
 			},

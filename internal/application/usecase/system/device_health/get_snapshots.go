@@ -9,7 +9,8 @@ import (
 )
 
 type GetSnapshotsInput struct {
-	Refs []domainsystem.DeviceHealthSnapshotRef
+	Refs          []domainsystem.DeviceHealthSnapshotRef
+	CondominiumID uint64
 }
 
 type GetSnapshotsUseCase struct {
@@ -18,6 +19,10 @@ type GetSnapshotsUseCase struct {
 
 type DeviceHealthSnapshotReader interface {
 	GetDeviceHealthSnapshots(ctx context.Context, refs []domainsystem.DeviceHealthSnapshotRef) ([]domainsystem.DeviceHealthSnapshot, error)
+}
+
+type scopedDeviceHealthSnapshotReader interface {
+	GetDeviceHealthSnapshotsInScope(ctx context.Context, refs []domainsystem.DeviceHealthSnapshotRef, condominiumID uint64) ([]domainsystem.DeviceHealthSnapshot, error)
 }
 
 func (uc GetSnapshotsUseCase) Execute(ctx context.Context, in GetSnapshotsInput) ([]domainsystem.DeviceHealthSnapshot, error) {
@@ -46,7 +51,14 @@ func (uc GetSnapshotsUseCase) Execute(ctx context.Context, in GetSnapshotsInput)
 		refs = append(refs, normalized)
 	}
 
-	return uc.Repo.GetDeviceHealthSnapshots(ctx, refs)
+	if in.CondominiumID == 0 {
+		return uc.Repo.GetDeviceHealthSnapshots(ctx, refs)
+	}
+	repo, ok := uc.Repo.(scopedDeviceHealthSnapshotReader)
+	if !ok {
+		return nil, fmt.Errorf("scoped device health snapshot reader is required")
+	}
+	return repo.GetDeviceHealthSnapshotsInScope(ctx, refs, in.CondominiumID)
 }
 
 func normalizeDeviceHealthSnapshotRef(ref domainsystem.DeviceHealthSnapshotRef) (domainsystem.DeviceHealthSnapshotRef, error) {

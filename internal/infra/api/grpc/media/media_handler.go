@@ -15,6 +15,7 @@ import (
 	usecaserecordingpolicybinding "github.com/macielcr7/vms-database/internal/application/usecase/media/recording_policy_binding"
 	usecaserecordingschedule "github.com/macielcr7/vms-database/internal/application/usecase/media/recording_schedule"
 	usecasereplay "github.com/macielcr7/vms-database/internal/application/usecase/media/replay"
+	usecasealert "github.com/macielcr7/vms-database/internal/application/usecase/system/alert"
 	portscatalog "github.com/macielcr7/vms-database/internal/domain/repository/catalog"
 	portsmedia "github.com/macielcr7/vms-database/internal/domain/repository/media"
 	mediapb "github.com/macielcr7/vms-proto-go/gen/database/media"
@@ -25,6 +26,7 @@ type MediaHandler struct {
 	mediapb.UnimplementedVmsDatabaseMediaServiceServer
 
 	maintenance           portsmedia.MediaMaintenanceRepository
+	ucRecoverAlert        usecasealert.ResolveRecoveredConversionUseCase
 	ucCreateRecording     usecaserecording.CreateUseCase
 	ucListRecording       usecaserecording.ListUseCase
 	ucGetRecording        usecaserecording.GetUseCase
@@ -67,6 +69,9 @@ type MediaHandler struct {
 	ucUpsertPolicyBinding usecaserecordingpolicybinding.UpsertUseCase
 	ucDeletePolicyBinding usecaserecordingpolicybinding.DeleteUseCase
 	ucCreateSchedule      usecaserecordingschedule.CreateUseCase
+	ucCoverage            usecaserecordingschedule.CoverageUseCase
+	ucGetRecovery         usecaserecordingschedule.GetRecoveryUseCase
+	ucSetRecovery         usecaserecordingschedule.SetRecoveryUseCase
 	ucListSchedules       usecaserecordingschedule.ListUseCase
 	ucUpdateSchedule      usecaserecordingschedule.UpdateUseCase
 	ucDeleteSchedule      usecaserecordingschedule.DeleteUseCase
@@ -75,8 +80,10 @@ type MediaHandler struct {
 	ucCreateBulkJob       usecasebulkoperationjob.CreateUseCase
 	ucGetBulkJob          usecasebulkoperationjob.GetUseCase
 	ucListBulkJobs        usecasebulkoperationjob.ListUseCase
+	ucListBulkJobItems    usecasebulkoperationjob.ListItemsUseCase
 	ucUpdateBulkJob       usecasebulkoperationjob.UpdateUseCase
 	ucUpdateBulkJobItem   usecasebulkoperationjob.UpdateItemUseCase
+	ucRecordJobProgress   usecasebulkoperationjob.RecordProgressUseCase
 	ucCreateEvidence      usecaseevidenceartifact.CreateUseCase
 	ucGetEvidence         usecaseevidenceartifact.GetUseCase
 	ucListEvidence        usecaseevidenceartifact.ListUseCase
@@ -98,7 +105,12 @@ func NewMediaHandler(
 	evidenceRepo portsmedia.EvidenceArtifactRepository,
 	clock portstime.Clock,
 ) *MediaHandler {
+	coverage, _ := schedulesRepo.(portsmedia.CoverageRepository)
+	recovery, _ := schedulesRepo.(portsmedia.RecoveryRepository)
 	return &MediaHandler{
+		ucCoverage:            usecaserecordingschedule.CoverageUseCase{Repo: coverage},
+		ucGetRecovery:         usecaserecordingschedule.GetRecoveryUseCase{Repo: recovery},
+		ucSetRecovery:         usecaserecordingschedule.SetRecoveryUseCase{Repo: recovery},
 		ucCreateRecording:     usecaserecording.CreateUseCase{Repo: recordingsRepo},
 		ucListRecording:       usecaserecording.ListUseCase{Repo: recordingsRepo},
 		ucGetRecording:        usecaserecording.GetUseCase{Repo: recordingsRepo},
@@ -122,7 +134,7 @@ func NewMediaHandler(
 		ucCreateLive:          usecaselivestreamsession.CreateUseCase{Repo: liveRepo, Clock: clock},
 		ucListLive:            usecaselivestreamsession.ListUseCase{Repo: liveRepo, Clock: clock},
 		ucGetLive:             usecaselivestreamsession.GetUseCase{Repo: liveRepo},
-		ucRenewLive:           usecaselivestreamsession.RenewUseCase{Repo: liveRepo, Clock: clock},
+		ucRenewLive:           usecaselivestreamsession.RenewUseCase{Repo: liveRepo},
 		ucUpdateLiveState:     usecaselivestreamsession.UpdateStreamStateUseCase{Repo: liveRepo, Clock: clock},
 		ucDeleteLive:          usecaselivestreamsession.DeleteUseCase{Repo: liveRepo},
 		ucCountActiveLive:     usecaselivestreamsession.CountActiveByCameraUseCase{Repo: liveRepo, Clock: clock},
@@ -149,8 +161,10 @@ func NewMediaHandler(
 		ucCreateBulkJob:       usecasebulkoperationjob.CreateUseCase{Repo: bulkJobsRepo},
 		ucGetBulkJob:          usecasebulkoperationjob.GetUseCase{Repo: bulkJobsRepo},
 		ucListBulkJobs:        usecasebulkoperationjob.ListUseCase{Repo: bulkJobsRepo},
+		ucListBulkJobItems:    usecasebulkoperationjob.ListItemsUseCase{Repo: bulkJobsRepo},
 		ucUpdateBulkJob:       usecasebulkoperationjob.UpdateUseCase{Repo: bulkJobsRepo},
 		ucUpdateBulkJobItem:   usecasebulkoperationjob.UpdateItemUseCase{Repo: bulkJobsRepo},
+		ucRecordJobProgress:   usecasebulkoperationjob.RecordProgressUseCase{Repo: bulkJobsRepo},
 		ucCreateEvidence:      usecaseevidenceartifact.CreateUseCase{Repo: evidenceRepo},
 		ucGetEvidence:         usecaseevidenceartifact.GetUseCase{Repo: evidenceRepo},
 		ucListEvidence:        usecaseevidenceartifact.ListUseCase{Repo: evidenceRepo},

@@ -134,10 +134,7 @@ func TestSmoke_MediaConversionFencing(t *testing.T) {
 			t.Fatalf("capture failure: %v", err)
 		}
 		pending := commonpb.ReplayStatus_REPLAY_STATUS_PENDING
-		pendingConversion := commonpb.ConversionStatus_CONVERSION_STATUS_PENDING
-		empty := ""
-		deleted := false
-		if out, err := media.UpdateReplaySession(ctx, &mediapb.UpdateReplaySessionRequest{ReplaySessionId: id, Status: &pending, ConversionStatus: &pendingConversion, Mp4FilePath: &empty, ConversionError: &empty, OriginalDeleted: &deleted}); err != nil || !out.GetUpdated() {
+		if out, err := media.ReserveReplayRecovery(ctx, &mediapb.ReserveReplayRecoveryRequest{ReplaySessionId: id}); err != nil || !out.GetReserved() {
 			t.Fatalf("capture reset: %v", err)
 		}
 		out, err := media.GetReplaySession(ctx, &mediapb.GetReplaySessionRequest{ReplaySessionId: id})

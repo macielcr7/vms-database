@@ -24,13 +24,7 @@ func (h *IamHandler) GetIdentityProviderByProviderKey(ctx context.Context, req *
 		ProviderKey: req.GetProviderKey(),
 	})
 	if err != nil {
-		if errors.Is(err, portscommon.ErrNotFound) {
-			return nil, status.Error(codes.NotFound, "identity provider not found")
-		}
-		if errors.Is(err, usecaseidentityprovider.ErrInvalidInput) {
-			return nil, grpcshared.InvalidArgument(err)
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, mapIdentityProviderError(err)
 	}
 
 	return &iampb.GetIdentityProviderResponse{IdentityProvider: mapIAMIdentityProvider(item)}, nil
@@ -39,10 +33,7 @@ func (h *IamHandler) GetIdentityProviderByProviderKey(ctx context.Context, req *
 func (h *IamHandler) ListIdentityProviders(ctx context.Context, req *iampb.ListIdentityProvidersRequest) (*iampb.ListIdentityProvidersResponse, error) {
 	items, err := h.ucListIdentityProviders.Execute(ctx)
 	if err != nil {
-		if errors.Is(err, usecaseidentityprovider.ErrInvalidInput) {
-			return nil, grpcshared.InvalidArgument(err)
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, mapIdentityProviderError(err)
 	}
 
 	resp := &iampb.ListIdentityProvidersResponse{}
@@ -72,6 +63,8 @@ func (h *IamHandler) UpsertIdentityProvider(ctx context.Context, req *iampb.Upse
 	}
 
 	item, err := h.ucUpsertIdentityProvider.Execute(ctx, usecaseidentityprovider.UpsertInput{
+		CreateOnly:                    req.GetCreateOnly(),
+		UpdateOnly:                    req.GetUpdateOnly(),
 		ProviderKey:                   req.GetProviderKey(),
 		Name:                          req.GetName(),
 		Type:                          req.GetProviderType(),
@@ -98,13 +91,44 @@ func (h *IamHandler) UpsertIdentityProvider(ctx context.Context, req *iampb.Upse
 		Status:                        statusStr,
 	})
 	if err != nil {
-		if errors.Is(err, usecaseidentityprovider.ErrInvalidInput) {
-			return nil, grpcshared.InvalidArgument(err)
+		if req.GetCreateOnly() && errors.Is(err, portscommon.ErrConflict) {
+			return nil, status.Error(codes.AlreadyExists, "identity provider key already exists")
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, mapIdentityProviderError(err)
 	}
 
 	return &iampb.UpsertIdentityProviderResponse{IdentityProvider: mapIAMIdentityProvider(item)}, nil
+}
+
+func (h *IamHandler) RecordIdentityProviderConnectionTest(ctx context.Context, req *iampb.RecordIdentityProviderConnectionTestRequest) (*iampb.RecordIdentityProviderConnectionTestResponse, error) {
+	if req == nil || req.GetTestedAt() == nil || req.GetTestedAt().CheckValid() != nil {
+		return nil, status.Error(codes.InvalidArgument, "valid tested_at is required")
+	}
+	err := h.ucRecordProviderConnectionTest.Execute(ctx, usecaseidentityprovider.RecordConnectionTestInput{
+		ProviderKey: req.GetProviderKey(),
+		TestedAt:    grpcshared.FromTimestamp(req.GetTestedAt()),
+		Success:     req.GetSuccess(),
+		Message:     req.GetMessage(),
+	})
+	if err != nil {
+		return nil, mapIdentityProviderError(err)
+	}
+	return &iampb.RecordIdentityProviderConnectionTestResponse{}, nil
+}
+
+func mapIdentityProviderError(err error) error {
+	switch {
+	case errors.Is(err, portscommon.ErrNotFound):
+		return status.Error(codes.NotFound, "identity provider not found")
+	case errors.Is(err, portscommon.ErrConflict):
+		return status.Error(codes.FailedPrecondition, "identity provider conflict")
+	case errors.Is(err, portsiam.ErrIdentityProviderSecretUnavailable):
+		return status.Error(codes.Unavailable, "identity provider client secret unavailable")
+	case errors.Is(err, usecaseidentityprovider.ErrInvalidInput):
+		return grpcshared.InvalidArgument(err)
+	default:
+		return status.Error(codes.Internal, err.Error())
+	}
 }
 
 func toDomainIdentityProviderRoleMappings(items []*iampb.IdentityProviderRoleMapping) []iamdomain.IdentityProviderRoleMapping {
@@ -169,6 +193,7 @@ func (h *IamHandler) ListExternalIdentities(ctx context.Context, req *iampb.List
 	}
 
 	resp := &iampb.ListExternalIdentitiesResponse{
+		UniqueUsers: out.UniqueUsers,
 		Meta: &iampb.PaginationMeta{
 			Page:    uint32(portscommon.NormalizePage(p.Page)),
 			PerPage: uint32(portscommon.NormalizePerPage(p.PerPage)),
@@ -254,6 +279,7 @@ func (h *IamHandler) RebindExternalIdentity(ctx context.Context, req *iampb.Rebi
 	item, err := h.ucRebindExternalIdentity.Execute(ctx, usecaseexternalidentity.RebindInput{
 		ExternalIdentityID: req.GetExternalIdentityId(),
 		UserID:             req.GetUserId(),
+		ExpectedUserID:     req.GetExpectedUserId(),
 	})
 	if err != nil {
 		if errors.Is(err, portscommon.ErrNotFound) {
@@ -278,10 +304,14 @@ func (h *IamHandler) DeleteExternalIdentity(ctx context.Context, req *iampb.Dele
 
 	err := h.ucDeleteExternalIdentity.Execute(ctx, usecaseexternalidentity.DeleteInput{
 		ExternalIdentityID: req.GetExternalIdentityId(),
+		ExpectedUserID:     req.GetExpectedUserId(),
 	})
 	if err != nil {
 		if errors.Is(err, portscommon.ErrNotFound) {
 			return nil, status.Error(codes.NotFound, "external identity not found")
+		}
+		if errors.Is(err, portscommon.ErrConflict) {
+			return nil, status.Error(codes.FailedPrecondition, "external identity conflict")
 		}
 		if errors.Is(err, usecaseexternalidentity.ErrInvalidInput) {
 			return nil, grpcshared.InvalidArgument(err)
@@ -298,14 +328,23 @@ func (h *IamHandler) UpsertExternalIdentity(ctx context.Context, req *iampb.Upse
 	}
 
 	item, err := h.ucUpsertExternalIdentity.Execute(ctx, usecaseexternalidentity.UpsertInput{
-		IdentityProviderID: req.GetIdentityProviderId(),
-		UserID:             req.GetUserId(),
-		Subject:            req.GetExternalSubject(),
-		Email:              req.GetExternalEmail(),
-		FullName:           req.GetExternalName(),
-		LastLoginAt:        grpcshared.FromTimestamp(req.GetLastLoginAt()),
+		CreateOnly:                 req.GetCreateOnly(),
+		ExpectedExternalIdentityID: req.GetExpectedExternalIdentityId(),
+		ExpectedIssuer:             req.GetExpectedIssuer(),
+		IdentityProviderID:         req.GetIdentityProviderId(),
+		UserID:                     req.GetUserId(),
+		Subject:                    req.GetExternalSubject(),
+		Email:                      req.GetExternalEmail(),
+		FullName:                   req.GetExternalName(),
+		LastLoginAt:                grpcshared.FromTimestamp(req.GetLastLoginAt()),
 	})
 	if err != nil {
+		if errors.Is(err, portscommon.ErrNotFound) {
+			return nil, status.Error(codes.NotFound, "identity provider or user not found")
+		}
+		if errors.Is(err, portscommon.ErrConflict) {
+			return nil, status.Error(codes.FailedPrecondition, "external identity conflict")
+		}
 		if errors.Is(err, usecaseexternalidentity.ErrInvalidInput) {
 			return nil, grpcshared.InvalidArgument(err)
 		}

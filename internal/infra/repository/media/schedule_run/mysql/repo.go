@@ -82,11 +82,13 @@ func (r *Repository) Claim(ctx context.Context, ref portsmedia.ScheduleRunRef) (
 			_, err = tx.ExecContext(ctx, `
 INSERT INTO recording_schedule_runs (
     schedule_id, scheduled_start, schedule_version, owner_token, lease_expires_at,
-    recording_id, outcome, outcome_reason, finished_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    recording_id, outcome, outcome_reason, finished_at,
+    scheduled_end, coverage_camera_id, coverage_dvr_id, coverage_condominium_id, coverage_channel, coverage_check_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT condominium_id FROM dvrs WHERE id=?),
+    (SELECT channel FROM cameras WHERE id=? AND dvr_id=?), ?)
 `, ref.ScheduleID, ref.ScheduledStart, schedule.version, ref.AttemptToken, expires,
 				nullableID(run.recordingID), nullableString(string(run.outcome)), nullableString(run.reason),
-				outcomeTime(run.outcome, now))
+				outcomeTime(run.outcome, now), end, schedule.cameraID, schedule.dvrID, schedule.dvrID, schedule.cameraID, schedule.dvrID, end)
 		} else {
 			_, err = tx.ExecContext(ctx, `
 UPDATE recording_schedule_runs

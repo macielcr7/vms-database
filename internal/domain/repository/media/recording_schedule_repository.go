@@ -9,12 +9,14 @@ import (
 )
 
 type RecordingScheduleListFilter struct {
-	ScheduleID uint64
-	DvrID      uint64
-	CameraID   uint64
-	Status     string
-	Enabled    *bool
-	Query      string
+	Window        *TimeWindow
+	CondominiumID uint64
+	ScheduleID    uint64
+	DvrID         uint64
+	CameraID      uint64
+	Status        string
+	Enabled       *bool
+	Query         string
 }
 
 type RecordingScheduleRepository interface {

@@ -20,6 +20,13 @@ type Digest struct {
 	Lines   []string
 }
 
+// Escalated labels the operator-facing copy while keeping the stored incident
+// and the webhook payload unchanged.
+func Escalated(alert domainsystem.Alert) domainsystem.Alert {
+	alert.Title = fmt.Sprintf("Aumento de gravidade do alerta #%d — %s", alert.ID, alert.Title)
+	return alert
+}
+
 func RenderSingle(alert domainsystem.Alert) Single {
 	title, headline := headlineForType(alert)
 	return Single{
@@ -93,8 +100,16 @@ func headlineForType(alert domainsystem.Alert) (title string, headline string) {
 		return "DVR offline", fmt.Sprintf("DVR indisponível: %s", conciseLine(alert))
 	case "CAMERA_OFFLINE":
 		return "Câmera offline", fmt.Sprintf("Câmera indisponível: %s", conciseLine(alert))
+	case domainsystem.DvrStorageFailure:
+		return "Armazenamento do DVR", conciseLine(alert)
+	case domainsystem.CameraRecordingStopped:
+		return "Gravação local interrompida", conciseLine(alert)
 	case "CONVERSION_FAILED":
 		return "Conversão falhou", fmt.Sprintf("Falha de conversão: %s", conciseLine(alert))
+	case "RECORDING_COVERAGE_GAP":
+		return "Lacuna na gravação agendada", conciseLine(alert)
+	case "RECORDING_COVERAGE_REVIEW":
+		return "Revisar cobertura da gravação", conciseLine(alert)
 	case "MEDIA_MISSING":
 		return "Mídia ausente", fmt.Sprintf("Mídia ausente: %s", conciseLine(alert))
 	case "STORAGE_WARNING":

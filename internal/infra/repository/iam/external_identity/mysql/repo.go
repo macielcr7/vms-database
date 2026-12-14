@@ -25,14 +25,33 @@ func New(db *mysqldb.DB) *Repository {
 	return &Repository{db: db.WithRepository("iam_external_identity")}
 }
 
-func (r *Repository) List(ctx context.Context, filter portsiam.ExternalIdentityListFilter, p portscommon.Pagination) ([]domainiam.ExternalIdentity, uint64, error) {
-	p = normalizePagination(p)
-	offset, limit := offsetLimit(p)
+const externalIdentitySelect = `
+SELECT ei.id, ei.identity_provider_id, ei.user_id, ei.external_subject, ei.external_email, ei.external_name,
+       ei.last_login_at, ei.created_at, ei.updated_at, ip.provider_key, ip.name, u.email, u.full_name, u.status
+`
 
+const externalIdentityFrom = `
+FROM external_identities ei
+INNER JOIN identity_providers ip ON ip.id = ei.identity_provider_id
+INNER JOIN users u ON u.id = ei.user_id
+`
+
+const externalIdentityListFrom = externalIdentityFrom + `
+INNER JOIN roles r ON r.id = u.role_id
+WHERE (? = 0 OR ei.identity_provider_id = ?)
+  AND (? = FALSE OR r.delegated_assignable = TRUE)
+  AND (? = '' OR (
+    ei.external_subject COLLATE utf8mb4_unicode_ci LIKE ?
+    OR COALESCE(ei.external_email, '') COLLATE utf8mb4_unicode_ci LIKE ?
+    OR u.email COLLATE utf8mb4_unicode_ci LIKE ?
+    OR u.full_name COLLATE utf8mb4_unicode_ci LIKE ?
+  ))
+`
+
+func (r *Repository) List(ctx context.Context, filter portsiam.ExternalIdentityListFilter, p portscommon.Pagination) ([]domainiam.ExternalIdentity, portsiam.ExternalIdentityCounts, error) {
+	offset, limit := offsetLimit(p)
 	sortCol := "ei.updated_at"
 	switch strings.ToLower(strings.TrimSpace(p.Sort)) {
-	case "", "updated_at":
-		sortCol = "ei.updated_at"
 	case "created_at":
 		sortCol = "ei.created_at"
 	case "last_login_at":
@@ -42,183 +61,223 @@ func (r *Repository) List(ctx context.Context, filter portsiam.ExternalIdentityL
 	case "user_email":
 		sortCol = "u.email"
 	}
+	orderDir := "DESC"
+	if strings.EqualFold(strings.TrimSpace(p.Order), "asc") {
+		orderDir = "ASC"
+	}
 
 	query := strings.TrimSpace(filter.Query)
 	queryLike := "%" + query + "%"
+	args := []any{filter.IdentityProviderID, filter.IdentityProviderID, filter.DelegatedAssignableOnly, query, queryLike, queryLike, queryLike, queryLike}
 
-	var totalI64 int64
-	err := r.db.QueryRowContext(ctx, `
-SELECT COUNT(*)
-FROM external_identities ei
-INNER JOIN identity_providers ip ON ip.id = ei.identity_provider_id
-INNER JOIN users u ON u.id = ei.user_id
-INNER JOIN roles r ON r.id = u.role_id
-WHERE (? = 0 OR ei.identity_provider_id = ?)
-  AND (? = FALSE OR r.delegated_assignable = TRUE)
-  AND (? = '' OR (
-    ei.external_subject COLLATE utf8mb4_unicode_ci LIKE ?
-    OR COALESCE(ei.external_email, '') COLLATE utf8mb4_unicode_ci LIKE ?
-    OR u.email COLLATE utf8mb4_unicode_ci LIKE ?
-    OR u.full_name COLLATE utf8mb4_unicode_ci LIKE ?
-  ))
-`, filter.IdentityProviderID, filter.IdentityProviderID, filter.DelegatedAssignableOnly, query, queryLike, queryLike, queryLike, queryLike).Scan(&totalI64)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	orderDir := strings.ToUpper(p.Order)
-	orderBy := fmt.Sprintf("%s %s, ei.id DESC", sortCol, orderDir)
-
-	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
-SELECT
-  ei.id, ei.identity_provider_id, ei.user_id, ei.external_subject, ei.external_email, ei.external_name, ei.last_login_at, ei.created_at, ei.updated_at,
-  ip.provider_key, ip.name,
-  u.email, u.full_name, u.status
-FROM external_identities ei
-INNER JOIN identity_providers ip ON ip.id = ei.identity_provider_id
-INNER JOIN users u ON u.id = ei.user_id
-INNER JOIN roles r ON r.id = u.role_id
-WHERE (? = 0 OR ei.identity_provider_id = ?)
-  AND (? = FALSE OR r.delegated_assignable = TRUE)
-  AND (? = '' OR (
-    ei.external_subject COLLATE utf8mb4_unicode_ci LIKE ?
-    OR COALESCE(ei.external_email, '') COLLATE utf8mb4_unicode_ci LIKE ?
-    OR u.email COLLATE utf8mb4_unicode_ci LIKE ?
-    OR u.full_name COLLATE utf8mb4_unicode_ci LIKE ?
-  ))
-ORDER BY %s
-LIMIT ? OFFSET ?
-`, orderBy), filter.IdentityProviderID, filter.IdentityProviderID, filter.DelegatedAssignableOnly, query, queryLike, queryLike, queryLike, queryLike, limit, offset)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
-
+	var counts portsiam.ExternalIdentityCounts
 	items := make([]domainiam.ExternalIdentity, 0)
-	for rows.Next() {
-		item, scanErr := scanExternalIdentity(rows)
-		if scanErr != nil {
-			return nil, 0, scanErr
+	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		err := tx.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(DISTINCT ei.user_id) "+externalIdentityListFrom, args...).Scan(&counts.Total, &counts.UniqueUsers)
+		if err != nil {
+			return err
 		}
-		items = append(items, item)
+
+		orderBy := fmt.Sprintf("ORDER BY %s %s, ei.id DESC LIMIT ? OFFSET ?", sortCol, orderDir)
+		rows, err := tx.QueryContext(ctx, externalIdentitySelect+externalIdentityListFrom+orderBy, append(args, limit, offset)...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			item, err := scanExternalIdentity(rows)
+			if err != nil {
+				return err
+			}
+			items = append(items, item)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, portsiam.ExternalIdentityCounts{}, err
 	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	return items, uint64(totalI64), nil
+	return items, counts, nil
 }
 
 func (r *Repository) GetByProviderAndSubject(ctx context.Context, identityProviderID uint64, subject string) (domainiam.ExternalIdentity, error) {
-	row := r.db.QueryRowContext(ctx, `
-SELECT
-  ei.id, ei.identity_provider_id, ei.user_id, ei.external_subject, ei.external_email, ei.external_name, ei.last_login_at, ei.created_at, ei.updated_at,
-  ip.provider_key, ip.name,
-  u.email, u.full_name, u.status
-FROM external_identities ei
-INNER JOIN identity_providers ip ON ip.id = ei.identity_provider_id
-INNER JOIN users u ON u.id = ei.user_id
-WHERE ei.identity_provider_id = ? AND ei.external_subject = ?
-`, identityProviderID, strings.TrimSpace(subject))
+	row := r.db.QueryRowContext(ctx, externalIdentitySelect+externalIdentityFrom+
+		"WHERE ei.identity_provider_id = ? AND ei.external_subject = ?", identityProviderID, subject)
 	return scanExternalIdentity(row)
 }
 
 func (r *Repository) GetByID(ctx context.Context, externalIdentityID uint64) (domainiam.ExternalIdentity, error) {
-	return r.getByID(ctx, externalIdentityID)
+	return getByID(ctx, r.db, externalIdentityID)
 }
 
 func (r *Repository) GetByProviderAndUser(ctx context.Context, identityProviderID, userID uint64) (domainiam.ExternalIdentity, error) {
-	row := r.db.QueryRowContext(ctx, `
-SELECT
-  ei.id, ei.identity_provider_id, ei.user_id, ei.external_subject, ei.external_email, ei.external_name, ei.last_login_at, ei.created_at, ei.updated_at,
-  ip.provider_key, ip.name,
-  u.email, u.full_name, u.status
-FROM external_identities ei
-INNER JOIN identity_providers ip ON ip.id = ei.identity_provider_id
-INNER JOIN users u ON u.id = ei.user_id
-WHERE ei.identity_provider_id = ? AND ei.user_id = ?
-`, identityProviderID, userID)
+	row := r.db.QueryRowContext(ctx, externalIdentitySelect+externalIdentityFrom+
+		"WHERE ei.identity_provider_id = ? AND ei.user_id = ?", identityProviderID, userID)
 	return scanExternalIdentity(row)
 }
 
-func (r *Repository) Rebind(ctx context.Context, externalIdentityID, userID uint64) (domainiam.ExternalIdentity, error) {
-	res, err := r.db.ExecContext(ctx, `
-UPDATE external_identities
-SET user_id = ?, updated_at = UTC_TIMESTAMP()
-WHERE id = ?
-`, userID, externalIdentityID)
-	if err != nil {
-		if mysqldb.IsDuplicateKeyErr(err) {
-			return domainiam.ExternalIdentity{}, portscommon.ErrConflict
+func (r *Repository) Rebind(ctx context.Context, externalIdentityID, userID, expectedUserID uint64) (domainiam.ExternalIdentity, error) {
+	var item domainiam.ExternalIdentity
+	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		if err := lockActiveUser(ctx, tx, userID); err != nil {
+			return err
 		}
-		return domainiam.ExternalIdentity{}, err
-	}
-	rowsAffected, err := res.RowsAffected()
+		currentUserID, err := lockBindingOwner(ctx, tx, externalIdentityID, expectedUserID)
+		if err != nil {
+			return err
+		}
+		if currentUserID != userID {
+			_, err := tx.ExecContext(ctx, `
+UPDATE external_identities SET user_id = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?
+`, userID, externalIdentityID)
+			if mysqldb.IsDuplicateKeyErr(err) {
+				return portscommon.ErrConflict
+			}
+			if err != nil {
+				return err
+			}
+		}
+		item, err = getByID(ctx, tx, externalIdentityID)
+		return err
+	})
 	if err != nil {
 		return domainiam.ExternalIdentity{}, err
 	}
-	if rowsAffected == 0 {
-		return domainiam.ExternalIdentity{}, portscommon.ErrNotFound
-	}
-	return r.getByID(ctx, externalIdentityID)
+	return item, nil
 }
 
-func (r *Repository) Delete(ctx context.Context, externalIdentityID uint64) error {
-	res, err := r.db.ExecContext(ctx, `DELETE FROM external_identities WHERE id = ?`, externalIdentityID)
-	if err != nil {
+func (r *Repository) Delete(ctx context.Context, externalIdentityID, expectedUserID uint64) error {
+	return mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		if _, err := lockBindingOwner(ctx, tx, externalIdentityID, expectedUserID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM external_identities WHERE id = ?`, externalIdentityID)
 		return err
+	})
+}
+
+func lockBindingOwner(ctx context.Context, tx *mysqldb.Tx, externalIdentityID, expectedUserID uint64) (uint64, error) {
+	var currentUserID uint64
+	err := tx.QueryRowContext(ctx, "SELECT user_id FROM external_identities WHERE id = ? FOR UPDATE", externalIdentityID).Scan(&currentUserID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, portscommon.ErrNotFound
 	}
-	rowsAffected, err := res.RowsAffected()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if rowsAffected == 0 {
+	if expectedUserID != 0 && currentUserID != expectedUserID {
+		return 0, portscommon.ErrConflict
+	}
+	return currentUserID, nil
+}
+
+func (r *Repository) Upsert(ctx context.Context, p portsiam.ExternalIdentityUpsertParams) (domainiam.ExternalIdentity, error) {
+	var item domainiam.ExternalIdentity
+	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		var issuer sql.NullString
+		var status domainiam.EntityStatus
+		// The issuer may only change while this same provider lock is held.
+		err := tx.QueryRowContext(ctx, "SELECT issuer_url, status FROM identity_providers WHERE id = ? FOR UPDATE", p.IdentityProviderID).Scan(&issuer, &status)
+		if errors.Is(err, sql.ErrNoRows) {
+			return portscommon.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if (p.ExpectedIssuer != "" && issuer.String != p.ExpectedIssuer) || (!p.CreateOnly && status != domainiam.EntityStatusActive) {
+			return portscommon.ErrConflict
+		}
+		if err := lockActiveUser(ctx, tx, p.UserID); err != nil {
+			return err
+		}
+
+		id, err := saveExternalIdentity(ctx, tx, p)
+		if err != nil {
+			return err
+		}
+		item, err = getByID(ctx, tx, id)
+		return err
+	})
+	if err != nil {
+		return domainiam.ExternalIdentity{}, err
+	}
+	return item, nil
+}
+
+func lockActiveUser(ctx context.Context, tx *mysqldb.Tx, userID uint64) error {
+	var status sql.NullString
+	err := tx.QueryRowContext(ctx, "SELECT status FROM users WHERE id = ? FOR SHARE", userID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
 		return portscommon.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if status.String != string(domainiam.EntityStatusActive) {
+		return portscommon.ErrConflict
 	}
 	return nil
 }
 
-func (r *Repository) Upsert(ctx context.Context, p portsiam.ExternalIdentityUpsertParams) (domainiam.ExternalIdentity, error) {
-	res, err := r.db.ExecContext(ctx, `
+func saveExternalIdentity(ctx context.Context, tx *mysqldb.Tx, p portsiam.ExternalIdentityUpsertParams) (uint64, error) {
+	if p.ExpectedExternalIdentityID != 0 {
+		return p.ExpectedExternalIdentityID, recordLogin(ctx, tx, p.ExpectedExternalIdentityID, p)
+	}
+	query := `
 INSERT INTO external_identities (
   identity_provider_id, user_id, external_subject, external_email, external_name, last_login_at
 ) VALUES (?, ?, ?, ?, ?, ?)
-ON DUPLICATE KEY UPDATE
-  user_id = VALUES(user_id),
-  external_email = VALUES(external_email),
-  external_name = VALUES(external_name),
-  last_login_at = VALUES(last_login_at),
-  updated_at = UTC_TIMESTAMP(),
-  id = LAST_INSERT_ID(id)
-`,
-		p.IdentityProviderID,
-		p.UserID,
-		strings.TrimSpace(p.ExternalSubject),
-		nullString(strings.TrimSpace(p.ExternalEmail)),
-		nullString(strings.TrimSpace(p.ExternalName)),
-		toNullTime(p.LastLoginAt),
-	)
+`
+	if p.CreateOnly {
+		p.LastLoginAt = time.Time{}
+	} else {
+		// Duplicate keys may match either uniqueness constraint. Capture the row without changing it.
+		query += "ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)"
+	}
+	email := nullString(strings.TrimSpace(p.ExternalEmail))
+	name := nullString(strings.TrimSpace(p.ExternalName))
+	lastLogin := toNullTime(p.LastLoginAt)
+	res, err := tx.ExecContext(ctx, query, p.IdentityProviderID, p.UserID, p.ExternalSubject, email, name, lastLogin)
+	if mysqldb.IsDuplicateKeyErr(err) {
+		return 0, portscommon.ErrConflict
+	}
 	if err != nil {
-		return domainiam.ExternalIdentity{}, err
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil || p.CreateOnly {
+		return uint64(id), err
 	}
 
-	id, err := res.LastInsertId()
-	if err != nil {
-		return domainiam.ExternalIdentity{}, err
-	}
-	return r.getByID(ctx, uint64(id))
+	return uint64(id), recordLogin(ctx, tx, uint64(id), p)
 }
 
-func (r *Repository) getByID(ctx context.Context, externalIdentityID uint64) (domainiam.ExternalIdentity, error) {
-	row := r.db.QueryRowContext(ctx, `
-SELECT
-  ei.id, ei.identity_provider_id, ei.user_id, ei.external_subject, ei.external_email, ei.external_name, ei.last_login_at, ei.created_at, ei.updated_at,
-  ip.provider_key, ip.name,
-  u.email, u.full_name, u.status
-FROM external_identities ei
-INNER JOIN identity_providers ip ON ip.id = ei.identity_provider_id
-INNER JOIN users u ON u.id = ei.user_id
-WHERE ei.id = ?
-`, externalIdentityID)
+func recordLogin(ctx context.Context, tx *mysqldb.Tx, id uint64, p portsiam.ExternalIdentityUpsertParams) error {
+	var providerID, userID uint64
+	var subject string
+	err := tx.QueryRowContext(ctx, "SELECT identity_provider_id, user_id, external_subject FROM external_identities WHERE id = ? FOR UPDATE", id).
+		Scan(&providerID, &userID, &subject)
+	if errors.Is(err, sql.ErrNoRows) {
+		return portscommon.ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	if providerID != p.IdentityProviderID || userID != p.UserID || subject != p.ExternalSubject {
+		return portscommon.ErrConflict
+	}
+	email := nullString(strings.TrimSpace(p.ExternalEmail))
+	name := nullString(strings.TrimSpace(p.ExternalName))
+	lastLogin := toNullTime(p.LastLoginAt)
+	_, err = tx.ExecContext(ctx, `
+UPDATE external_identities
+SET external_email = ?, external_name = ?, last_login_at = ?
+WHERE id = ? AND (last_login_at IS NULL OR last_login_at <= ?)
+`, email, name, lastLogin, id, lastLogin)
+	return err
+}
+
+func getByID(ctx context.Context, db mysqldb.DBTX, externalIdentityID uint64) (domainiam.ExternalIdentity, error) {
+	row := db.QueryRowContext(ctx, externalIdentitySelect+externalIdentityFrom+"WHERE ei.id = ?", externalIdentityID)
 	return scanExternalIdentity(row)
 }
 

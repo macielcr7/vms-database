@@ -190,8 +190,16 @@ func (h *IamHandler) UpdateUser(ctx context.Context, req *iampb.UpdateUserReques
 		patch.ForcePasswordChange = &v
 	}
 
-	u, err := h.ucUpdateUser.Execute(ctx, usecaseuser.UpdateInput{UserID: req.UserId, Patch: patch})
+	if req.GetPasswordSessionId() != 0 && req.GetContext().GetUserId() != req.UserId {
+		return nil, status.Error(codes.PermissionDenied, "password session must belong to the caller")
+	}
+	u, err := h.ucUpdateUser.Execute(ctx, usecaseuser.UpdateInput{
+		UserID: req.UserId, PasswordSessionID: req.GetPasswordSessionId(), Patch: patch,
+	})
 	if err != nil {
+		if errors.Is(err, portsiam.ErrSessionAuthorizationChanged) {
+			return nil, status.Error(codes.Unauthenticated, "session no longer active")
+		}
 		if errors.Is(err, portscommon.ErrNotFound) {
 			return nil, status.Error(codes.NotFound, "user not found")
 		}

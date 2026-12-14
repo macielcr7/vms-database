@@ -23,6 +23,7 @@ type ReplaySession struct {
 	FileSize             uint64
 	ConversionStatus     string
 	ConversionGeneration uint64
+	CaptureGeneration    uint64
 	ConversionStartedAt  time.Time
 	Mp4FileName          string
 	Mp4FilePath          string

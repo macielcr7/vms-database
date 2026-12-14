@@ -31,9 +31,10 @@ func (r *Repository) UpsertOpen(ctx context.Context, p domainsystem.AlertUpsertP
 	defer func() { _ = tx.Rollback() }()
 
 	var id uint64
+	var preserveLoginHold bool
 	err = tx.QueryRowContext(ctx, `
-SELECT id
-FROM system_alerts
+SELECT id, `+manualLoginHold+`
+FROM system_alerts a
 WHERE alert_type = ?
   AND resource_type <=> ?
   AND resource_id <=> ?
@@ -41,14 +42,20 @@ WHERE alert_type = ?
 ORDER BY id DESC
 LIMIT 1
 FOR UPDATE
-`, p.AlertType, nullableStringValue(p.ResourceType), nullableUint64Value(p.ResourceID)).Scan(&id)
+`, p.AlertType, nullableStringValue(p.ResourceType), nullableUint64Value(p.ResourceID)).Scan(&id, &preserveLoginHold)
 	switch {
 	case err == nil:
-		if _, err := tx.ExecContext(ctx, `
+		// A generic offline retry must not erase an unresolved SDK rejection.
+		if preserveLoginHold {
+			_, err = tx.ExecContext(ctx, "UPDATE system_alerts SET updated_at = UTC_TIMESTAMP() WHERE id = ?", id)
+		} else {
+			_, err = tx.ExecContext(ctx, `
 UPDATE system_alerts
 SET severity = ?, title = ?, message = ?, source = ?, updated_at = UTC_TIMESTAMP()
 WHERE id = ?
-`, string(p.Severity), p.Title, p.Message, p.Source, id); err != nil {
+`, string(p.Severity), p.Title, p.Message, p.Source, id)
+		}
+		if err != nil {
 			return domainsystem.Alert{}, false, err
 		}
 		alert, err := scanAlert(tx.QueryRowContext(ctx, selectAlertByIDQuery, id))
@@ -66,26 +73,8 @@ WHERE id = ?
 		}
 		return alert, true, nil
 	case errors.Is(err, sql.ErrNoRows):
-		result, err := tx.ExecContext(ctx, `
-INSERT INTO system_alerts (
-  alert_type, severity, title, message, source, resource_type, resource_id
-) VALUES (?, ?, ?, ?, ?, ?, ?)
-`, p.AlertType, string(p.Severity), p.Title, p.Message, p.Source, nullableStringValue(p.ResourceType), nullableUint64Value(p.ResourceID))
+		alert, err := insertOpenAlertTx(ctx, tx, p)
 		if err != nil {
-			return domainsystem.Alert{}, false, err
-		}
-		insertID, err := result.LastInsertId()
-		if err != nil {
-			return domainsystem.Alert{}, false, err
-		}
-		alert, err := scanAlert(tx.QueryRowContext(ctx, selectAlertByIDQuery, insertID))
-		if err != nil {
-			return domainsystem.Alert{}, false, err
-		}
-		if _, err := syncEventForAlertTx(ctx, tx, alert); err != nil {
-			return domainsystem.Alert{}, false, err
-		}
-		if err := appendDeviceHealthEventTx(ctx, tx, alert, domainsystem.DeviceHealthEventTypeOpened); err != nil {
 			return domainsystem.Alert{}, false, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -95,6 +84,32 @@ INSERT INTO system_alerts (
 	default:
 		return domainsystem.Alert{}, false, err
 	}
+}
+
+func insertOpenAlertTx(ctx context.Context, tx *mysqldb.Tx, p domainsystem.AlertUpsertParams) (domainsystem.Alert, error) {
+	result, err := tx.ExecContext(ctx, `
+INSERT INTO system_alerts (
+  alert_type, severity, title, message, source, resource_type, resource_id
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+`, p.AlertType, string(p.Severity), p.Title, p.Message, p.Source, nullableStringValue(p.ResourceType), nullableUint64Value(p.ResourceID))
+	if err != nil {
+		return domainsystem.Alert{}, err
+	}
+	insertID, err := result.LastInsertId()
+	if err != nil {
+		return domainsystem.Alert{}, err
+	}
+	alert, err := scanAlert(tx.QueryRowContext(ctx, selectAlertByIDQuery, insertID))
+	if err != nil {
+		return domainsystem.Alert{}, err
+	}
+	if _, err := syncEventForAlertTx(ctx, tx, alert); err != nil {
+		return domainsystem.Alert{}, err
+	}
+	if err := appendDeviceHealthEventTx(ctx, tx, alert, domainsystem.DeviceHealthEventTypeOpened); err != nil {
+		return domainsystem.Alert{}, err
+	}
+	return alert, nil
 }
 
 func (r *Repository) List(ctx context.Context, filter portssystem.ListAlertsFilter) ([]domainsystem.Alert, error) {
@@ -226,6 +241,21 @@ func (r *Repository) Resolve(ctx context.Context, alertID uint64, p portssystem.
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	return r.resolveAndCommit(ctx, tx, alertID, p)
+}
+
+func (r *Repository) resolveAndCommit(ctx context.Context, tx *mysqldb.Tx, alertID uint64, p portssystem.ResolveAlertParams) (domainsystem.Alert, bool, error) {
+	alert, updated, err := r.resolveWithHistoryTx(ctx, tx, alertID, p)
+	if err != nil {
+		return domainsystem.Alert{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domainsystem.Alert{}, false, err
+	}
+	return alert, updated, nil
+}
+
+func (r *Repository) resolveWithHistoryTx(ctx context.Context, tx *mysqldb.Tx, alertID uint64, p portssystem.ResolveAlertParams) (domainsystem.Alert, bool, error) {
 	alert, updated, err := r.resolveAlertTx(ctx, tx, alertID, p)
 	if err != nil {
 		return domainsystem.Alert{}, false, err
@@ -237,9 +267,6 @@ func (r *Repository) Resolve(ctx context.Context, alertID uint64, p portssystem.
 		if err := appendDeviceHealthEventTx(ctx, tx, alert, domainsystem.DeviceHealthEventTypeResolved); err != nil {
 			return domainsystem.Alert{}, false, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return domainsystem.Alert{}, false, err
 	}
 	return alert, updated, nil
 }
@@ -303,13 +330,14 @@ func (r *Repository) findByID(ctx context.Context, alertID uint64) (domainsystem
 	return alert, nil
 }
 
-const selectAlertByIDQuery = `
+const selectAlertsQuery = `
 SELECT
   id, alert_type, severity, title, message, source, resource_type, resource_id,
   acknowledged, acknowledged_by, acknowledged_at, resolved, resolved_at, created_at, updated_at
 FROM system_alerts
-WHERE id = ?
 `
+
+const selectAlertByIDQuery = selectAlertsQuery + "WHERE id = ?"
 
 type rowScanner interface {
 	Scan(dest ...any) error

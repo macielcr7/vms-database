@@ -32,6 +32,28 @@ func TestNewUser_DefaultsAndNormalize(t *testing.T) {
 	}
 }
 
+func TestPasswordValidationMatchesLogin(t *testing.T) {
+	for _, password := range []string{" ", "\t\n", "\u00a0"} {
+		_, createErr := NewUser(NewUserParams{
+			Username: "operator", Email: "operator@example.com", Password: password,
+			FullName: "Operator", RoleID: 1,
+		})
+		updateErr := (UserUpdatePatch{Password: &password}).Validate()
+		for _, err := range []error{createErr, updateErr} {
+			var fe validation.FieldErrors
+			if !errors.As(err, &fe) || fe["password"] != "required" {
+				t.Fatalf("expected a password error for whitespace, got %v", err)
+			}
+		}
+	}
+	password := "  valid with spaces  "
+	patch := UserUpdatePatch{Password: &password}
+	patch.Normalize()
+	if err := patch.Validate(); err != nil || *patch.Password != "  valid with spaces  " {
+		t.Fatalf("a nonblank password must be preserved, got err=%v", err)
+	}
+}
+
 func TestNewUser_FieldErrors(t *testing.T) {
 	_, err := NewUser(NewUserParams{})
 	if err == nil {

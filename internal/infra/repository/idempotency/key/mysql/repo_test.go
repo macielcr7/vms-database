@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	mysqldriver "github.com/go-sql-driver/mysql"
 	mysqldb "github.com/macielcr7/vms-database/internal/infra/database/mysql"
 )
 
@@ -26,19 +25,20 @@ func TestRepository_Acquire_ReacquiresExpiredKeyWithNewOwnerToken(t *testing.T) 
 	mock.ExpectExec(regexp.QuoteMeta(`
 INSERT INTO idempotency_keys (scope, idempotency_key, request_hash, owner_token, status, expires_at)
 VALUES (?, ?, ?, ?, 'started', ?)
+ON DUPLICATE KEY UPDATE id = id + LAST_INSERT_ID(0)
 `)).
 		WithArgs("scope-1", "key-1", sqlmock.AnyArg(), "owner-new", sqlmock.AnyArg()).
-		WillReturnError(&mysqldriver.MySQLError{Number: 1062, Message: "duplicate"})
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`
-SELECT scope, idempotency_key, request_hash, owner_token, status, response_json, expires_at, created_at
+SELECT scope, idempotency_key, request_hash, owner_token, status, response_json, expires_at, created_at, execution_started_at
 FROM idempotency_keys
 WHERE scope = ? AND idempotency_key = ?
 FOR UPDATE
 `)).
 		WithArgs("scope-1", "key-1").
 		WillReturnRows(sqlmock.NewRows([]string{
-			"scope", "idempotency_key", "request_hash", "owner_token", "status", "response_json", "expires_at", "created_at",
-		}).AddRow("scope-1", "key-1", "hash-old", "owner-old", "started", nil, expiredAt, createdAt))
+			"scope", "idempotency_key", "request_hash", "owner_token", "status", "response_json", "expires_at", "created_at", "execution_started_at",
+		}).AddRow("scope-1", "key-1", "hash-old", "owner-old", "started", nil, expiredAt, createdAt, nil))
 	mock.ExpectExec(regexp.QuoteMeta(`
 UPDATE idempotency_keys
 SET request_hash = ?, owner_token = ?, status = 'started', response_json = NULL, expires_at = ?, created_at = CURRENT_TIMESTAMP
@@ -69,15 +69,15 @@ func TestRepository_Complete_UsesOwnerTokenFence(t *testing.T) {
 
 	mock.ExpectExec(regexp.QuoteMeta(`
 UPDATE idempotency_keys
-SET status='completed', response_json = ?
+SET status='completed', response_json = ?, execution_started_at = IF(?, execution_started_at, NULL)
 WHERE scope = ? AND idempotency_key = ?
   AND status = 'started'
   AND (owner_token = ? OR owner_token IS NULL)
 `)).
-		WithArgs(sqlmock.AnyArg(), "scope-1", "key-1", "owner-a").
+		WithArgs(sqlmock.AnyArg(), false, "scope-1", "key-1", "owner-a").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	updated, err := repo.Complete(context.Background(), "scope-1", "key-1", "owner-a", map[string]any{"ok": true})
+	updated, err := repo.Complete(context.Background(), "scope-1", "key-1", "owner-a", map[string]any{"ok": true}, false)
 	if err != nil {
 		t.Fatalf("Complete() err=%v", err)
 	}
@@ -97,7 +97,7 @@ func TestRepository_Fail_UsesOwnerTokenFence(t *testing.T) {
 UPDATE idempotency_keys
 SET status='failed', response_json = ?
 WHERE scope = ? AND idempotency_key = ?
-  AND status = 'started'
+  AND status = 'started' AND execution_started_at IS NULL
   AND (owner_token = ? OR owner_token IS NULL)
 `)).
 		WithArgs(sqlmock.AnyArg(), "scope-1", "key-1", "owner-a").

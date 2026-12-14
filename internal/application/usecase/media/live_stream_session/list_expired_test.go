@@ -14,7 +14,7 @@ func TestListExpiredUseCase_Execute(t *testing.T) {
 
 	uc := ListExpiredUseCase{
 		Repo: fakeRepo{
-			listExpiredFn: func(_ context.Context, receivedNow time.Time, limit uint32) ([]domainmedia.LiveStreamSession, error) {
+			listExpiredFn: func(_ context.Context, receivedNow time.Time, condominiumID uint64, limit uint32) ([]domainmedia.LiveStreamSession, error) {
 				called = true
 				if !receivedNow.Equal(now) {
 					t.Fatalf("now=%v want %v", receivedNow, now)
@@ -22,13 +22,16 @@ func TestListExpiredUseCase_Execute(t *testing.T) {
 				if limit != 25 {
 					t.Fatalf("limit=%d want 25", limit)
 				}
+				if condominiumID != 9 {
+					t.Fatalf("condominium_id=%d want 9", condominiumID)
+				}
 				return []domainmedia.LiveStreamSession{{ID: 7}}, nil
 			},
 		},
 		Clock: fakeClock{now: now},
 	}
 
-	items, err := uc.Execute(context.Background(), ListExpiredInput{Limit: 25})
+	items, err := uc.Execute(context.Background(), ListExpiredInput{CondominiumID: 9, Limit: 25})
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}

@@ -25,6 +25,28 @@ type ResolveUseCase struct {
 	Now              func() time.Time
 }
 
+// ResolveRecoveredConversionUseCase notifies only after the conditional
+// resolution and its associated event have committed.
+type ResolveRecoveredConversionUseCase struct {
+	Repo             portssystem.ConversionAlertRepository
+	ResolvedNotifier portnotification.ResolvedAlertNotifier
+}
+
+func (uc ResolveRecoveredConversionUseCase) Execute(ctx context.Context, in portssystem.ConversionRecovery) error {
+	if uc.Repo == nil || in.ResourceID == 0 || in.Generation == 0 ||
+		(in.ResourceType != "recording" && in.ResourceType != "replay") {
+		return fmt.Errorf("%w: invalid conversion recovery", ErrInvalidInput)
+	}
+	alert, updated, err := uc.Repo.ResolveRecoveredConversion(ctx, in)
+	if err != nil {
+		return err
+	}
+	if updated && uc.ResolvedNotifier != nil {
+		uc.ResolvedNotifier.NotifyAlertResolved(ctx, alert)
+	}
+	return nil
+}
+
 func (uc ResolveUseCase) Execute(ctx context.Context, in ResolveInput) (ResolveOutput, error) {
 	if uc.Repo == nil {
 		return ResolveOutput{}, fmt.Errorf("%w: repo is required", ErrInvalidInput)

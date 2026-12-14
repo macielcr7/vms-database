@@ -19,6 +19,14 @@ func (h *MediaHandler) ListRecordingSchedules(ctx context.Context, req *mediapb.
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
 
+	condominiumID, err := grpcshared.ResolveCondominiumScope(req.GetContext(), 0)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	window, err := mediaTimeWindow(req.GetFrom(), req.GetTo())
+	if err != nil {
+		return nil, err
+	}
 	var enabled *bool
 	if req.Enabled != nil {
 		value := req.GetEnabled()
@@ -27,12 +35,14 @@ func (h *MediaHandler) ListRecordingSchedules(ctx context.Context, req *mediapb.
 
 	out, err := h.ucListSchedules.Execute(ctx, usecaserecordingschedule.ListInput{
 		Filter: portsmedia.RecordingScheduleListFilter{
-			ScheduleID: req.GetScheduleId(),
-			DvrID:      req.GetDvrId(),
-			CameraID:   req.GetCameraId(),
-			Status:     strings.ToLower(strings.TrimSpace(req.GetStatus())),
-			Enabled:    enabled,
-			Query:      strings.TrimSpace(req.GetQuery()),
+			Window:        window,
+			CondominiumID: condominiumID,
+			ScheduleID:    req.GetScheduleId(),
+			DvrID:         req.GetDvrId(),
+			CameraID:      req.GetCameraId(),
+			Status:        strings.ToLower(strings.TrimSpace(req.GetStatus())),
+			Enabled:       enabled,
+			Query:         strings.TrimSpace(req.GetQuery()),
 		},
 		Pagination: portscommon.Pagination{
 			Page:    int(req.GetPage()),
@@ -54,20 +64,12 @@ func (h *MediaHandler) ListRecordingSchedules(ctx context.Context, req *mediapb.
 		items = append(items, mapMediaRecordingSchedule(item))
 	}
 
-	page := req.GetPage()
-	if page == 0 {
-		page = 1
-	}
-	perPage := req.GetPerPage()
-	if perPage == 0 {
-		perPage = 20
-	}
-
 	return &mediapb.ListRecordingSchedulesResponse{
-		Items:   items,
-		Page:    page,
-		PerPage: perPage,
-		Total:   out.Total,
+		Items:             items,
+		TimeWindowApplied: window != nil,
+		Page:              uint32(portscommon.NormalizePage(int(req.GetPage()))),
+		PerPage:           uint32(portscommon.NormalizePerPage(int(req.GetPerPage()))),
+		Total:             out.Total,
 	}, nil
 }
 

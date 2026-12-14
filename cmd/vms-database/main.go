@@ -14,6 +14,7 @@ import (
 	"github.com/macielcr7/vms-database/internal/app"
 	"github.com/macielcr7/vms-database/internal/config"
 	grpciface "github.com/macielcr7/vms-database/internal/infra/api/grpc"
+	"github.com/macielcr7/vms-database/internal/infra/api/grpc/admission"
 	httpobservability "github.com/macielcr7/vms-database/internal/infra/api/http/observability"
 	"github.com/macielcr7/vms-database/internal/infra/database/mysql"
 	prometheusmetrics "github.com/macielcr7/vms-database/internal/infra/metrics/prometheus"
@@ -63,21 +64,25 @@ import (
 )
 
 func main() {
+	// Public distribution: keep the create-user entry point.
 	if len(os.Args) > 1 {
-		if os.Args[1] != "create-user" {
-			fmt.Fprintln(os.Stderr, "usage: vms-database [create-user --help]")
+		switch os.Args[1] {
+		case "create-user":
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err := createUser(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv("MYSQL_DSN"))
+			cancel()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "accounts", "control-data", "rotate-sso-client-secrets":
+			// Existing commands are dispatched below.
+		default:
+			fmt.Fprintln(os.Stderr, "usage: vms-database [create-user|accounts|control-data|rotate-sso-client-secrets]")
 			os.Exit(2)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := createUser(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv("MYSQL_DSN"))
-		cancel()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		return
 	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -86,9 +91,36 @@ func main() {
 	}))
 	slog.SetDefault(logger)
 
+	if len(os.Args) > 1 && os.Args[1] == "accounts" {
+		if err := runAccounts(ctx, os.Args[2:], os.Stdin, os.Stdout); err != nil {
+			logger.Error("account provisioning failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "control-data" {
+		if err := runControlData(ctx, os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			logger.Error("control data maintenance failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	rotateSSOSecrets := len(os.Args) > 1 && os.Args[1] == "rotate-sso-client-secrets"
+	if rotateSSOSecrets && len(os.Args) != 2 {
+		logger.Error("usage: vms-database rotate-sso-client-secrets")
+		os.Exit(1)
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Error("config load failed", "err", err)
+		os.Exit(1)
+	}
+	identityProviderSecrets, err := mysqlidentityprovider.NewSecretCipher(cfg.SSOClientSecretActiveKeyID, cfg.SSOClientSecretKeys)
+	if err != nil {
+		logger.Error("sso encryption configuration failed", "err", err)
 		os.Exit(1)
 	}
 
@@ -108,6 +140,21 @@ func main() {
 	db, err := mysql.OpenContext(ctx, cfg.MySQLDSN)
 	if err != nil {
 		logger.Error("mysql open failed", "err", err)
+		os.Exit(1)
+	}
+	if rotateSSOSecrets {
+		defer db.Close()
+		count, err := mysqlidentityprovider.New(db, identityProviderSecrets).RotateClientSecrets(ctx)
+		if err != nil {
+			logger.Error("sso client secret rotation failed", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("sso client secret rotation complete", "credentials_updated", count)
+		return
+	}
+
+	if err := verifyAccounts(ctx, db, os.Getenv("VMS_ACCOUNT_MODE")); err != nil {
+		logger.Error("account verification failed", "err", err)
 		os.Exit(1)
 	}
 
@@ -277,12 +324,18 @@ func main() {
 	acknowledgedAlertNotifier := alertfanout.NewAcknowledged(alertWebhook, alertSlack, alertEmail, alertPagerDuty)
 	resolvedAlertNotifier := alertfanout.NewResolved(alertPagerDuty, alertWebhook, alertSlack, alertEmail)
 
+	admissionController := admission.New(metricsRegistry)
 	srv := grpc.NewServer(
+		grpc.MaxRecvMsgSize(admission.MaxMessageBytes),
+		grpc.MaxSendMsgSize(admission.MaxMessageBytes),
+		grpc.MaxConcurrentStreams(64),
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
+		grpc.StatsHandler(metricsRegistry.GRPCPayloadStats()),
 		grpc.ChainUnaryInterceptor(
 			grpciface.UnaryCorrelationInterceptor(),
 			metricsRegistry.UnaryServerInterceptor(),
 			grpciface.UnaryLoggingInterceptor(logger),
+			admissionController.Unary,
 		),
 	)
 
@@ -293,7 +346,7 @@ func main() {
 
 		Users:              mysqluser.New(db),
 		ServiceAccounts:    mysqlserviceaccount.New(db),
-		IdentityProviders:  mysqlidentityprovider.New(db),
+		IdentityProviders:  mysqlidentityprovider.New(db, identityProviderSecrets),
 		ExternalIdentities: mysqlexternalidentity.New(db),
 		Roles:              mysqlrole.New(db),
 		Permissions:        mysqlpermission.New(db),

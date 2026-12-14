@@ -21,6 +21,7 @@ type User struct {
 	Status              EntityStatus
 	LastLogin           time.Time
 	PasswordChangedAt   time.Time
+	AuthGeneration      uint64
 	ForcePasswordChange bool
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
@@ -91,7 +92,7 @@ func validateNewUser(u User, password string) error {
 	v := userValidation{
 		Username:   u.Username,
 		Email:      u.Email,
-		Password:   password,
+		Password:   strings.TrimSpace(password), // Validate like login, preserving the original password for hashing.
 		FullName:   u.FullName,
 		RoleID:     u.RoleID,
 		Department: u.Department,
@@ -179,7 +180,7 @@ func (p UserUpdatePatch) Validate() error {
 		type v struct {
 			Password string `valid:"required"`
 		}
-		ok, err := govalidator.ValidateStruct(v{Password: *p.Password})
+		ok, err := govalidator.ValidateStruct(v{Password: strings.TrimSpace(*p.Password)})
 		if !ok || err != nil {
 			fe.Merge(validation.ToFieldErrors(err))
 		}

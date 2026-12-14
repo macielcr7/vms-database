@@ -63,8 +63,8 @@ func (p LiveStreamSessionCreateParams) Validate() error {
 }
 
 type LiveStreamSessionRenewParams struct {
-	StreamID  *string
-	ExpiresAt time.Time
+	StreamID   *string
+	TTLSeconds uint32
 }
 
 func NewLiveStreamSessionRenew(p LiveStreamSessionRenewParams) (LiveStreamSessionRenewParams, error) {
@@ -132,16 +132,13 @@ func (p *LiveStreamSessionRenewParams) Normalize() {
 		value := strings.TrimSpace(*p.StreamID)
 		p.StreamID = &value
 	}
-	if !p.ExpiresAt.IsZero() {
-		p.ExpiresAt = p.ExpiresAt.UTC()
-	}
 }
 
 func (p LiveStreamSessionRenewParams) Validate() error {
 	fe := validation.FieldErrors{}
 
-	if p.ExpiresAt.IsZero() {
-		fe["expires_at"] = "required"
+	if p.TTLSeconds == 0 {
+		fe["ttl_seconds"] = "required"
 	}
 	if p.StreamID != nil {
 		type streamValue struct {

@@ -63,13 +63,12 @@ func (r *Repository) List(ctx context.Context, filter portsmedia.RecordingListFi
 	query := strings.TrimSpace(filter.Query)
 	queryLike := "%" + query + "%"
 
-	var totalI64 int64
-	err := r.db.QueryRowContext(ctx, `
-SELECT COUNT(*)
+	// Count and page must use exactly the same scope and interval.
+	selection := `
 FROM recordings r
 JOIN dvrs d ON d.id = r.dvr_id
-WHERE (? = 0 OR dvr_id = ?)
-  AND (? = 0 OR camera_id = ?)
+WHERE (? = 0 OR r.dvr_id = ?)
+  AND (? = 0 OR r.camera_id = ?)
   AND (? = 0 OR d.condominium_id = ?)
   AND (? = '' OR r.status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
   AND (? = '' OR (
@@ -77,7 +76,18 @@ WHERE (? = 0 OR dvr_id = ?)
     OR r.file_path COLLATE utf8mb4_unicode_ci LIKE ?
     OR r.status_message COLLATE utf8mb4_unicode_ci LIKE ?
   ))
-`, filter.DvrID, filter.DvrID, filter.CameraID, filter.CameraID, filter.CondominiumID, filter.CondominiumID, status, status, query, queryLike, queryLike, queryLike).Scan(&totalI64)
+`
+	args := []any{
+		filter.DvrID, filter.DvrID, filter.CameraID, filter.CameraID, filter.CondominiumID, filter.CondominiumID,
+		status, status, query, queryLike, queryLike, queryLike,
+	}
+	if w := filter.Window; w != nil {
+		selection += ` AND r.start_time < ? AND (r.end_time > ? OR (r.end_time IS NULL AND r.status IN ('pending', 'processing')))`
+		from, to := w.WholeSecondBounds()
+		args = append(args, to, from)
+	}
+	var totalI64 int64
+	err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) "+selection, args...).Scan(&totalI64)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -93,21 +103,11 @@ SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.file_name, r.file_path, r.file_size, r.duration, r.start_time, r.end_time,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.recording_type, r.status, r.status_message, r.retention_days, r.replacement_recording_id, r.root_recording_id, r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
-FROM recordings r
-JOIN dvrs d ON d.id = r.dvr_id
-WHERE (? = 0 OR r.dvr_id = ?)
-  AND (? = 0 OR r.camera_id = ?)
-  AND (? = 0 OR d.condominium_id = ?)
-  AND (? = '' OR r.status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
-  AND (? = '' OR (
-    r.file_name COLLATE utf8mb4_unicode_ci LIKE ?
-    OR r.file_path COLLATE utf8mb4_unicode_ci LIKE ?
-    OR r.status_message COLLATE utf8mb4_unicode_ci LIKE ?
-  ))
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate, r.continuation_generation, r.captured_duration_ms
+%s
 ORDER BY %s
 LIMIT ? OFFSET ?
-`, orderBy), filter.DvrID, filter.DvrID, filter.CameraID, filter.CameraID, filter.CondominiumID, filter.CondominiumID, status, status, query, queryLike, queryLike, queryLike, limit, offset)
+`, selection, orderBy), append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -121,12 +121,16 @@ LIMIT ? OFFSET ?
 }
 
 func (r *Repository) Get(ctx context.Context, recordingID uint64) (media.Recording, error) {
-	row := r.db.QueryRowContext(ctx, `
+	return getRecording(ctx, r.db, recordingID)
+}
+
+func getRecording(ctx context.Context, db mysqldb.DBTX, recordingID uint64) (media.Recording, error) {
+	row := db.QueryRowContext(ctx, `
 SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.file_name, r.file_path, r.file_size, r.duration, r.start_time, r.end_time,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.recording_type, r.status, r.status_message, r.retention_days, r.replacement_recording_id, r.root_recording_id, r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate, r.continuation_generation, r.captured_duration_ms
 FROM recordings r
 JOIN dvrs d ON d.id = r.dvr_id
 WHERE r.id = ?
@@ -153,6 +157,11 @@ func (r *Repository) Update(ctx context.Context, recordingID uint64, patch ports
 		set = append(set, "file_size = ?")
 		args = append(args, int64(derefUint64(patch.FileSize)))
 	}
+	if patch.CapturedDurationMS != nil {
+		// Preserve the first successful measurement across retries.
+		set = append(set, "captured_duration_ms = COALESCE(captured_duration_ms, ?)")
+		args = append(args, *patch.CapturedDurationMS)
+	}
 	if patch.SourceFrameRate != nil {
 		set = append(set, "source_frame_rate = ?")
 		args = append(args, *patch.SourceFrameRate)
@@ -172,6 +181,9 @@ func (r *Repository) Update(ctx context.Context, recordingID uint64, patch ports
 			conditions = append(conditions, "status IN ('pending', 'processing', 'failed')")
 		}
 	}
+	if patch.Status != nil || patch.SourceFrameRate != nil || patch.CapturedDurationMS != nil {
+		conditions = append(conditions, "continuation_generation = 0")
+	}
 	if patch.StatusMessage != nil {
 		v := strings.TrimSpace(derefString(patch.StatusMessage))
 		if v == "" {
@@ -182,6 +194,10 @@ func (r *Repository) Update(ctx context.Context, recordingID uint64, patch ports
 		}
 	}
 	if patch.ReplacementRecordingID != nil {
+		// The legacy setter can initialize the link but cannot overwrite a reserved successor.
+		hasExpectation = true
+		conditions = append(conditions, "(replacement_recording_id IS NULL OR replacement_recording_id = ?)")
+		conditionArgs = append(conditionArgs, *patch.ReplacementRecordingID)
 		if derefUint64(patch.ReplacementRecordingID) == 0 {
 			set = append(set, "replacement_recording_id = NULL")
 		} else {
@@ -333,7 +349,7 @@ SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.file_name, r.file_path, r.file_size, r.duration, r.start_time, r.end_time,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.recording_type, r.status, r.status_message, r.retention_days, r.replacement_recording_id, r.root_recording_id, r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate, r.continuation_generation, r.captured_duration_ms
 FROM recordings r
 JOIN dvrs d ON d.id = r.dvr_id
 WHERE r.status = 'completed'
@@ -360,30 +376,49 @@ func (r *Repository) ListExpired(ctx context.Context, referenceTime time.Time, d
 	recStatuses := sanitizeStatuses(statuses, []string{"completed", "failed"})
 	convStatuses := sanitizeStatuses(conversionStatuses, []string{"completed", "failed", "skipped"})
 
+	// Use the shortest positive override or the fallback to bound the date scan.
+	// Zero-day overrides use their own index branch. Local clocks with offset
+	// transitions use the exact age check because TIMESTAMP ranges can be ambiguous.
 	query := `
 SELECT
   r.id, r.dvr_id, r.camera_id, r.user_id, r.file_name, r.file_path, r.file_size, r.duration, r.start_time, r.end_time,
   COALESCE(d.condominium_id, 0) AS condominium_id,
   r.recording_type, r.status, r.status_message, r.retention_days, r.replacement_recording_id, r.root_recording_id, r.conversion_status, r.conversion_generation, r.mp4_file_name, r.mp4_file_path, r.mp4_file_size, r.mp4_duration_seconds,
-  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate
+  r.conversion_started_at, r.conversion_completed_at, r.conversion_error, r.original_deleted, r.created_at, r.updated_at, r.source_frame_rate, r.continuation_generation, r.captured_duration_ms
 FROM recordings r
 JOIN dvrs d ON d.id = r.dvr_id
 WHERE UNIX_TIMESTAMP(?) - UNIX_TIMESTAMP(r.created_at) >= (COALESCE(r.retention_days, ?) * 86400)
+  AND (
+    r.retention_days = 0
+    OR NOT (
+      @@session.time_zone IN ('UTC', 'Etc/UTC')
+      OR LEFT(@@session.time_zone, 1) IN ('+', '-')
+      OR (@@session.time_zone = 'SYSTEM' AND @@system_time_zone = 'UTC')
+    )
+    OR r.created_at <= FROM_UNIXTIME(GREATEST(
+      CAST(UNIX_TIMESTAMP(?) AS DECIMAL(20,6)) - COALESCE(LEAST(?, (
+        SELECT MIN(retention_days) FROM recordings WHERE retention_days > 0
+      )), ?) * 86400,
+      1
+    ))
+  )
   AND r.status IN (` + placeholders(len(recStatuses)) + `)
   AND r.conversion_status IN (` + placeholders(len(convStatuses)) + `)
+  AND r.retention_attempt = 0 AND ` + maintenancemysql.RetentionAllowedSQL("r") + `
 ORDER BY r.created_at ASC, r.id ASC
 LIMIT ?
 `
 
-	args := make([]any, 0, 3+len(recStatuses)+len(convStatuses))
-	args = append(args, referenceTime.UTC(), defaultRetentionDays)
+	args := make([]any, 0, 7+len(recStatuses)+len(convStatuses))
+	referenceUTC := referenceTime.UTC()
+	args = append(args, referenceUTC, defaultRetentionDays, referenceUTC, defaultRetentionDays, defaultRetentionDays)
 	for _, status := range recStatuses {
 		args = append(args, status)
 	}
 	for _, status := range convStatuses {
 		args = append(args, status)
 	}
-	args = append(args, sanitizeLimit(limit))
+	args = append(args, string(portsmedia.MaintenanceRecording), sanitizeLimit(limit))
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -395,7 +430,8 @@ LIMIT ?
 }
 
 func (r *Repository) Delete(ctx context.Context, recordingID uint64) (bool, error) {
-	res, err := r.db.ExecContext(ctx, `DELETE FROM recordings WHERE id = ? AND retention_attempt = 0`, recordingID)
+	res, err := r.db.ExecContext(ctx, `DELETE FROM recordings WHERE id = ? AND retention_attempt = 0 AND `+
+		maintenancemysql.RetentionAllowedSQL("recordings"), recordingID, string(portsmedia.MaintenanceRecording))
 	if err != nil {
 		return false, err
 	}
@@ -428,7 +464,7 @@ func scanRecording(r rowScanner) (media.Recording, error) {
 		fileSize               sql.NullInt64
 		duration               sql.NullInt32
 		startTime              time.Time
-		endTime                time.Time
+		endTime                sql.NullTime
 		condominiumID          uint64
 		recordingType          string
 		status                 string
@@ -449,6 +485,8 @@ func scanRecording(r rowScanner) (media.Recording, error) {
 		createdAt              sql.NullTime
 		updatedAt              sql.NullTime
 		sourceFrameRate        string
+		continuationGeneration uint64
+		captured               *uint64
 	)
 
 	err := r.Scan(
@@ -482,6 +520,8 @@ func scanRecording(r rowScanner) (media.Recording, error) {
 		&createdAt,
 		&updatedAt,
 		&sourceFrameRate,
+		&continuationGeneration,
+		&captured,
 	)
 	if err != nil {
 		return media.Recording{}, err
@@ -495,18 +535,20 @@ func scanRecording(r rowScanner) (media.Recording, error) {
 		FileName:               fileName,
 		FilePath:               filePath,
 		SourceFrameRate:        sourceFrameRate,
+		CapturedDurationMS:     captured,
 		RecordingType:          recordingType,
 		Status:                 status,
 		StatusMessage:          scanNullString(statusMessage),
 		RetentionDays:          uint32(retentionDays.Int64),
 		ReplacementRecordingID: 0,
 		RootRecordingID:        0,
+		ContinuationGeneration: continuationGeneration,
 		ConversionStatus:       conversionStatus,
 		ConversionGeneration:   conversionGeneration,
 		Mp4FileName:            scanNullString(mp4FileName),
 		Mp4FilePath:            scanNullString(mp4FilePath),
 		StartTime:              startTime,
-		EndTime:                endTime,
+		EndTime:                endTime.Time,
 	}
 	if userID.Valid {
 		out.UserID = uint64(userID.Int64)
@@ -603,10 +645,7 @@ func sanitizeStatuses(values []string, defaults []string) []string {
 }
 
 func sanitizeLimit(limit uint32) uint32 {
-	if limit == 0 {
-		return 100
-	}
-	return limit
+	return portscommon.NormalizeBatchLimit(limit, portscommon.MaxLegacyBatchLimit)
 }
 
 func derefString(p *string) string {

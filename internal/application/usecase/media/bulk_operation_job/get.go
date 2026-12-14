@@ -9,7 +9,8 @@ import (
 )
 
 type GetInput struct {
-	ID uint64
+	ID           uint64
+	InlineBudget *portsmedia.BulkOperationJobInlineBudget
 }
 
 type GetUseCase struct {
@@ -20,5 +21,5 @@ func (uc GetUseCase) Execute(ctx context.Context, in GetInput) (domainmedia.Bulk
 	if uc.Repo == nil {
 		return domainmedia.BulkOperationJob{}, fmt.Errorf("%w: repo is required", ErrInvalidInput)
 	}
-	return uc.Repo.Get(ctx, in.ID)
+	return uc.Repo.Get(ctx, in.ID, in.InlineBudget)
 }

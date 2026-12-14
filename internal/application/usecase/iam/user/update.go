@@ -24,8 +24,9 @@ type UpdatePatch struct {
 }
 
 type UpdateInput struct {
-	UserID uint64
-	Patch  UpdatePatch
+	UserID            uint64
+	PasswordSessionID uint64
+	Patch             UpdatePatch
 }
 
 type UpdateUseCase struct {
@@ -63,6 +64,18 @@ func (uc UpdateUseCase) Execute(ctx context.Context, in UpdateInput) (domainiam.
 	}
 
 	var passwordHash *string
+	if in.PasswordSessionID != 0 {
+		if dp.Password == nil {
+			return domainiam.User{}, fmt.Errorf("%w: password is required", ErrInvalidInput)
+		}
+		current, err := uc.Repo.GetPasswordHashForSession(ctx, in.UserID, in.PasswordSessionID)
+		if err != nil {
+			return domainiam.User{}, err
+		}
+		if uc.Hasher.Compare(current, *dp.Password) == nil {
+			return domainiam.User{}, fmt.Errorf("%w: choose a different password", ErrInvalidInput)
+		}
+	}
 	if dp.Password != nil {
 		hash, err := uc.Hasher.Hash(*dp.Password)
 		if err != nil {
@@ -75,7 +88,8 @@ func (uc UpdateUseCase) Execute(ctx context.Context, in UpdateInput) (domainiam.
 		Username:            dp.Username,
 		Email:               dp.Email,
 		PasswordHash:        passwordHash,
-		InvalidateSessions:  passwordHash != nil,
+		PasswordSessionID:   in.PasswordSessionID,
+		InvalidateSessions:  passwordHash != nil || (dp.ForcePasswordChange != nil && *dp.ForcePasswordChange),
 		FullName:            dp.FullName,
 		RoleID:              dp.RoleID,
 		CondominiumID:       dp.CondominiumID,

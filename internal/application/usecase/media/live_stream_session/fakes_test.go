@@ -13,11 +13,11 @@ type fakeRepo struct {
 	createFn            func(context.Context, portsmedia.LiveStreamSessionCreateParams) (domainmedia.LiveStreamSession, error)
 	listFn              func(context.Context, portsmedia.LiveStreamSessionListFilter, portscommon.Pagination, time.Time) ([]domainmedia.LiveStreamSession, uint64, error)
 	getFn               func(context.Context, uint64) (domainmedia.LiveStreamSession, error)
-	renewFn             func(context.Context, uint64, portsmedia.LiveStreamSessionRenewParams, time.Time) (domainmedia.LiveStreamSession, error)
-	updateStreamStateFn func(context.Context, uint64, portsmedia.LiveStreamSessionStreamStateParams, time.Time) (domainmedia.LiveStreamSession, error)
+	renewFn             func(context.Context, uint64, portsmedia.LiveStreamSessionRenewParams) (domainmedia.LiveStreamSession, error)
+	updateStreamStateFn func(context.Context, uint64, portsmedia.LiveStreamSessionStreamStateParams) (domainmedia.LiveStreamSession, error)
 	deleteFn            func(context.Context, uint64) (portsmedia.DeleteLiveStreamSessionOutput, error)
 	countActiveByCamera func(context.Context, uint64, time.Time) (uint32, error)
-	listExpiredFn       func(context.Context, time.Time, uint32) ([]domainmedia.LiveStreamSession, error)
+	listExpiredFn       func(context.Context, time.Time, uint64, uint32) ([]domainmedia.LiveStreamSession, error)
 }
 
 func (f fakeRepo) Create(ctx context.Context, p portsmedia.LiveStreamSessionCreateParams) (domainmedia.LiveStreamSession, error) {
@@ -41,16 +41,16 @@ func (f fakeRepo) Get(ctx context.Context, sessionID uint64) (domainmedia.LiveSt
 	return domainmedia.LiveStreamSession{}, nil
 }
 
-func (f fakeRepo) Renew(ctx context.Context, sessionID uint64, p portsmedia.LiveStreamSessionRenewParams, now time.Time) (domainmedia.LiveStreamSession, error) {
+func (f fakeRepo) Renew(ctx context.Context, sessionID uint64, p portsmedia.LiveStreamSessionRenewParams) (domainmedia.LiveStreamSession, error) {
 	if f.renewFn != nil {
-		return f.renewFn(ctx, sessionID, p, now)
+		return f.renewFn(ctx, sessionID, p)
 	}
 	return domainmedia.LiveStreamSession{}, nil
 }
 
-func (f fakeRepo) UpdateStreamState(ctx context.Context, sessionID uint64, p portsmedia.LiveStreamSessionStreamStateParams, now time.Time) (domainmedia.LiveStreamSession, error) {
+func (f fakeRepo) UpdateStreamState(ctx context.Context, sessionID uint64, p portsmedia.LiveStreamSessionStreamStateParams) (domainmedia.LiveStreamSession, error) {
 	if f.updateStreamStateFn != nil {
-		return f.updateStreamStateFn(ctx, sessionID, p, now)
+		return f.updateStreamStateFn(ctx, sessionID, p)
 	}
 	return domainmedia.LiveStreamSession{}, nil
 }
@@ -69,9 +69,9 @@ func (f fakeRepo) CountActiveByCamera(ctx context.Context, cameraID uint64, now 
 	return 0, nil
 }
 
-func (f fakeRepo) ListExpired(ctx context.Context, now time.Time, limit uint32) ([]domainmedia.LiveStreamSession, error) {
+func (f fakeRepo) ListExpired(ctx context.Context, now time.Time, condominiumID uint64, limit uint32) ([]domainmedia.LiveStreamSession, error) {
 	if f.listExpiredFn != nil {
-		return f.listExpiredFn(ctx, now, limit)
+		return f.listExpiredFn(ctx, now, condominiumID, limit)
 	}
 	return nil, nil
 }

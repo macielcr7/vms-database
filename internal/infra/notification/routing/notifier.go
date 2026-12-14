@@ -101,21 +101,27 @@ func newWithNow(inner portnotification.AlertNotifier, policy Policy, now func() 
 }
 
 func (n *Notifier) NotifyAlertOpened(ctx context.Context, alert domainsystem.Alert) {
-	if n == nil || n.inner == nil {
+	if n.allows(ctx, alert) {
+		n.inner.NotifyAlertOpened(ctx, alert)
+	}
+}
+
+func (n *Notifier) NotifyAlertEscalated(ctx context.Context, alert domainsystem.Alert) {
+	// Keep lifecycle subscribers informed without paging an operator again.
+	if n == nil || alert.Resolved || (alert.Acknowledged && n.channel != "webhook") {
 		return
 	}
-	if !alert.Severity.IsValid() {
-		return
+	if target, ok := n.inner.(portnotification.EscalatedAlertNotifier); ok && n.allows(ctx, alert) {
+		target.NotifyAlertEscalated(ctx, alert)
 	}
-	allowedBySeverity := !alert.Severity.LessThan(n.effectiveMinSeverity(alert.AlertType))
-	allowedByEscalation := n.isEscalated(ctx, alert)
-	if !allowedBySeverity && !allowedByEscalation {
-		return
+}
+
+func (n *Notifier) allows(ctx context.Context, alert domainsystem.Alert) bool {
+	if n == nil || n.inner == nil || !alert.Severity.IsValid() {
+		return false
 	}
-	if n.isSuppressedByMaintenance(ctx, alert) {
-		return
-	}
-	n.inner.NotifyAlertOpened(ctx, alert)
+	return (!alert.Severity.LessThan(n.effectiveMinSeverity(alert.AlertType)) || n.isEscalated(ctx, alert)) &&
+		!n.isSuppressedByMaintenance(ctx, alert)
 }
 
 func (n *Notifier) effectiveMinSeverity(alertType string) domainsystem.AlertSeverity {
@@ -130,7 +136,7 @@ func (n *Notifier) effectiveMinSeverity(alertType string) domainsystem.AlertSeve
 }
 
 func (n *Notifier) isSuppressedByMaintenance(ctx context.Context, alert domainsystem.Alert) bool {
-	if n == nil || (n.maintenanceWindow == nil && len(n.maintenanceSchedule) == 0 && len(n.maintenanceCalendar) == 0) {
+	if n == nil || (n.maintenanceWindow == nil && len(n.maintenanceSchedule) == 0 && len(n.maintenanceCalendar) == 0 && n.dynamicCalendarProvider == nil) {
 		return false
 	}
 	if alert.Severity.IsValid() && !alert.Severity.LessThan(n.maintenanceBypassSeverity) {

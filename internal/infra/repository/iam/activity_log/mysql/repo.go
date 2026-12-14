@@ -3,7 +3,6 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strings"
 
 	portscommon "github.com/macielcr7/vms-database/internal/domain/repository/common"
@@ -47,6 +46,15 @@ INSERT INTO user_activity_log (
 	return uint64(id), nil
 }
 
+const activityLogSelect = `
+SELECT id, user_id, action, resource_type, resource_id, details, ip_address, user_agent, session_id, created_at
+FROM user_activity_log
+WHERE (? = 0 OR user_id = ?)
+  AND (? = '' OR action = ?)
+`
+
+const activityLogOrder = " ORDER BY created_at DESC, id DESC"
+
 func (r *Repository) ListUserActivityLogs(ctx context.Context, filter portsiam.UserActivityLogListFilter, p portscommon.Pagination) ([]portsiam.UserActivityLog, uint64, error) {
 	p = normalizePagination(p)
 	offset, limit := offsetLimit(p)
@@ -58,16 +66,30 @@ func (r *Repository) ListUserActivityLogs(ctx context.Context, filter portsiam.U
 		return nil, 0, err
 	}
 
-	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
-SELECT id, user_id, action, resource_type, resource_id, details, ip_address, user_agent, session_id, created_at
-FROM user_activity_log
-WHERE (? = 0 OR user_id = ?)
-  AND (? = '' OR action = ?)
-ORDER BY %s
-LIMIT ? OFFSET ?
-`, "created_at DESC, id DESC"), filter.UserID, filter.UserID, action, action, limit, offset)
+	items, err := r.queryActivityLogs(ctx, activityLogSelect+activityLogOrder+" LIMIT ? OFFSET ?", filter.UserID, filter.UserID, action, action, limit, offset)
 	if err != nil {
 		return nil, 0, err
+	}
+	return items, total, nil
+}
+
+// ListUserActivityLogsPage reads a bounded range ordered from newest to oldest.
+func (r *Repository) ListUserActivityLogsPage(ctx context.Context, filter portsiam.UserActivityLogListFilter, before *portsiam.UserActivityLogCursor, limit int) ([]portsiam.UserActivityLog, error) {
+	action := strings.TrimSpace(filter.Action)
+	query := activityLogSelect
+	args := []any{filter.UserID, filter.UserID, action, action}
+	if before != nil {
+		// Keep NULL timestamps in the ordered range so scanning reports them as on the offset path.
+		query += " AND (created_at < ? OR (created_at = ? AND id < ?) OR created_at IS NULL)"
+		args = append(args, before.CreatedAt, before.CreatedAt, before.LogID)
+	}
+	return r.queryActivityLogs(ctx, query+activityLogOrder+" LIMIT ?", append(args, limit)...)
+}
+
+func (r *Repository) queryActivityLogs(ctx context.Context, query string, args ...any) ([]portsiam.UserActivityLog, error) {
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -94,7 +116,7 @@ LIMIT ? OFFSET ?
 			&sessionID,
 			&item.CreatedAt,
 		); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		if userID.Valid {
 			item.UserID = uint64(userID.Int64)
@@ -117,22 +139,27 @@ LIMIT ? OFFSET ?
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
-	return out, total, nil
+	return out, nil
 }
 
 func (r *Repository) CountUserActivityLogs(ctx context.Context, filter portsiam.UserActivityLogListFilter) (uint64, error) {
 	action := strings.TrimSpace(filter.Action)
 
-	var totalI64 int64
-	if err := r.db.QueryRowContext(ctx, `
+	query := `
 SELECT COUNT(*)
 FROM user_activity_log
 WHERE (? = 0 OR user_id = ?)
-  AND (? = '' OR action = ?)
-`, filter.UserID, filter.UserID, action, action).Scan(&totalI64); err != nil {
+  AND (? = '' OR action = ?)`
+	args := []any{filter.UserID, filter.UserID, action, action}
+	if !filter.CreatedSince.IsZero() {
+		query += " AND created_at >= ?"
+		args = append(args, filter.CreatedSince.UTC())
+	}
+	var totalI64 int64
+	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&totalI64); err != nil {
 		return 0, err
 	}
 

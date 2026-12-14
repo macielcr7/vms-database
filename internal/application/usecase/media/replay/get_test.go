@@ -12,6 +12,7 @@ import (
 )
 
 type fakeGetReplayRepo struct {
+	fakeReplayRepo
 	item  domainmedia.ReplaySession
 	err   error
 	gotID uint64

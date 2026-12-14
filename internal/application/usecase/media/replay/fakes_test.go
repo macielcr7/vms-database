@@ -23,6 +23,12 @@ func (fakeReplayRepo) Get(ctx context.Context, replayID uint64) (domainmedia.Rep
 func (fakeReplayRepo) Update(ctx context.Context, replayID uint64, patch portsmedia.ReplaySessionUpdatePatch) (bool, error) {
 	return true, nil
 }
+func (fakeReplayRepo) ReserveRecovery(context.Context, uint64, uint64) (domainmedia.ReplaySession, bool, error) {
+	return domainmedia.ReplaySession{}, false, nil
+}
+func (fakeReplayRepo) UpdateCapture(context.Context, uint64, portsmedia.ReplayCaptureUpdate) (portsmedia.ReplayCaptureResult, error) {
+	return portsmedia.ReplayCaptureResult{}, nil
+}
 func (fakeReplayRepo) ListPendingConversion(context.Context, []string, uint32) ([]domainmedia.ReplaySession, error) {
 	return nil, nil
 }

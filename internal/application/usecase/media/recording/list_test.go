@@ -11,6 +11,7 @@ import (
 )
 
 type listRecordingRepoSpy struct {
+	fakeRecordingRepo
 	filter portsmedia.RecordingListFilter
 	p      portscommon.Pagination
 	items  []domainmedia.Recording

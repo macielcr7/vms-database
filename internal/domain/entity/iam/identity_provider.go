@@ -17,28 +17,33 @@ type IdentityProviderRequiredClaim struct {
 }
 
 type IdentityProvider struct {
-	ID                  uint64
-	ProviderKey         string
-	Name                string
-	Type                string
-	IssuerURL           string
-	ClientID            string
-	ClientSecret        string
-	RedirectURL         string
-	Scopes              []string
-	AllowEmailLinking   bool
-	AllowedEmailDomains []string
-	RequiredClaims      []IdentityProviderRequiredClaim
-	SyncEmail           bool
-	SyncFullName        bool
-	SyncRole            bool
-	DepartmentClaimKey  string
-	RoleClaimKey        string
-	DefaultRoleID       uint64
-	RoleMappings        []IdentityProviderRoleMapping
-	Status              EntityStatus
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	ID                    uint64
+	ProviderKey           string
+	Name                  string
+	Type                  string
+	IssuerURL             string
+	ClientID              string
+	ClientSecret          string
+	RedirectURL           string
+	Scopes                []string
+	AllowEmailLinking     bool
+	AllowedEmailDomains   []string
+	RequiredClaims        []IdentityProviderRequiredClaim
+	SyncEmail             bool
+	SyncFullName          bool
+	SyncRole              bool
+	DepartmentClaimKey    string
+	RoleClaimKey          string
+	DefaultRoleID         uint64
+	RoleMappings          []IdentityProviderRoleMapping
+	Status                EntityStatus
+	MetadataOnly          bool
+	LastTestAt            time.Time
+	LastTestSuccess       bool
+	LastTestMessage       string
+	CredentialUnavailable bool
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
 }
 
 func (p *IdentityProvider) Normalize() {

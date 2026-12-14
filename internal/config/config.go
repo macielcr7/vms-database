@@ -32,6 +32,8 @@ type Config struct {
 	GRPCPort                             int
 	MetricsPort                          int
 	MySQLDSN                             string
+	SSOClientSecretActiveKeyID           string
+	SSOClientSecretKeys                  string
 	AlertWebhookEnabled                  bool
 	AlertWebhookURL                      string
 	AlertWebhookBearerToken              string
@@ -108,6 +110,8 @@ func Load() (Config, error) {
 	cfg.GRPCPort = getEnvInt("GRPC_PORT", 50051)
 	cfg.MetricsPort = getEnvInt("METRICS_PORT", 9101)
 	cfg.MySQLDSN = os.Getenv("MYSQL_DSN")
+	cfg.SSOClientSecretActiveKeyID = os.Getenv("SSO_CLIENT_SECRET_ACTIVE_KEY_ID")
+	cfg.SSOClientSecretKeys = os.Getenv("SSO_CLIENT_SECRET_KEYS")
 	cfg.AlertWebhookEnabled = getEnvBool("ALERT_WEBHOOK_ENABLED", false)
 	cfg.AlertWebhookURL = os.Getenv("ALERT_WEBHOOK_URL")
 	cfg.AlertWebhookBearerToken = os.Getenv("ALERT_WEBHOOK_BEARER_TOKEN")

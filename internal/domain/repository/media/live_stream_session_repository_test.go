@@ -23,11 +23,11 @@ func (liveStreamSessionRepositoryStub) Get(context.Context, uint64) (domainmedia
 	return domainmedia.LiveStreamSession{ID: 1, CameraID: 9}, nil
 }
 
-func (liveStreamSessionRepositoryStub) Renew(context.Context, uint64, LiveStreamSessionRenewParams, time.Time) (domainmedia.LiveStreamSession, error) {
+func (liveStreamSessionRepositoryStub) Renew(context.Context, uint64, LiveStreamSessionRenewParams) (domainmedia.LiveStreamSession, error) {
 	return domainmedia.LiveStreamSession{ID: 1, StreamID: "stream-1"}, nil
 }
 
-func (liveStreamSessionRepositoryStub) UpdateStreamState(context.Context, uint64, LiveStreamSessionStreamStateParams, time.Time) (domainmedia.LiveStreamSession, error) {
+func (liveStreamSessionRepositoryStub) UpdateStreamState(context.Context, uint64, LiveStreamSessionStreamStateParams) (domainmedia.LiveStreamSession, error) {
 	return domainmedia.LiveStreamSession{ID: 1, RequestedStreamType: "main", EffectiveStreamType: "sub"}, nil
 }
 
@@ -42,7 +42,7 @@ func (liveStreamSessionRepositoryStub) CountActiveByCamera(context.Context, uint
 	return 2, nil
 }
 
-func (liveStreamSessionRepositoryStub) ListExpired(context.Context, time.Time, uint32) ([]domainmedia.LiveStreamSession, error) {
+func (liveStreamSessionRepositoryStub) ListExpired(context.Context, time.Time, uint64, uint32) ([]domainmedia.LiveStreamSession, error) {
 	return []domainmedia.LiveStreamSession{{ID: 1}}, nil
 }
 

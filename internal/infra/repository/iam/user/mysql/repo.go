@@ -67,7 +67,7 @@ WHERE (? = 0 OR users.role_id = ?)
 
 	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
 SELECT users.id, users.username, users.email, users.full_name, users.role_id, COALESCE(users.condominium_id, 0) AS condominium_id, users.department, users.phone, users.avatar_url, users.status,
-       users.last_login, users.password_changed_at, users.force_password_change, users.created_at, users.updated_at
+       users.last_login, users.password_changed_at, users.force_password_change, users.created_at, users.updated_at, users.auth_generation
 FROM users
 INNER JOIN roles ON roles.id = users.role_id
 WHERE (? = 0 OR users.role_id = ?)
@@ -100,7 +100,7 @@ LIMIT ? OFFSET ?
 func (r *Repository) Get(ctx context.Context, userID uint64) (iam.User, error) {
 	row := r.db.QueryRowContext(ctx, `
 SELECT id, username, email, full_name, role_id, COALESCE(condominium_id, 0) AS condominium_id, department, phone, avatar_url, status,
-       last_login, password_changed_at, force_password_change, created_at, updated_at
+       last_login, password_changed_at, force_password_change, created_at, updated_at, auth_generation
 FROM users
 WHERE id = ?
 `, userID)
@@ -145,6 +145,20 @@ INSERT INTO users (
 		return iam.User{}, err
 	}
 	return r.Get(ctx, uint64(id))
+}
+
+const activePasswordSession = ` AND status = 'active' AND EXISTS (
+  SELECT 1 FROM user_sessions s
+  WHERE s.id = ? AND s.user_id = users.id AND s.is_active = TRUE AND s.expires_at > CURRENT_TIMESTAMP
+)`
+
+func (r *Repository) GetPasswordHashForSession(ctx context.Context, userID, sessionID uint64) (string, error) {
+	var hash string
+	err := r.db.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE id = ?"+activePasswordSession, userID, sessionID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", portsiam.ErrSessionAuthorizationChanged
+	}
+	return hash, err
 }
 
 func (r *Repository) Update(ctx context.Context, userID uint64, patch portsiam.UserUpdatePatch) (iam.User, error) {
@@ -216,13 +230,25 @@ func (r *Repository) Update(ctx context.Context, userID uint64, patch portsiam.U
 		args = append(args, derefBool(patch.ForcePasswordChange))
 	}
 
+	invalidateSessions := patch.InvalidateSessions || patch.PasswordHash != nil ||
+		(patch.Status != nil && *patch.Status == string(iam.EntityStatusInactive))
+	if invalidateSessions {
+		set = append(set, "auth_generation = auth_generation + 1")
+	}
+
 	if len(set) == 0 {
 		return r.Get(ctx, userID)
 	}
 
 	execUpdate := func(dbt mysqldb.DBTX) error {
 		updateArgs := append(append([]any{}, args...), userID)
-		res, err := dbt.ExecContext(ctx, "UPDATE users SET "+strings.Join(set, ", ")+" WHERE id = ?", updateArgs...)
+		query := "UPDATE users SET " + strings.Join(set, ", ") + " WHERE id = ?"
+		// Recheck after hashing. A concurrent reset or logout may have revoked the session.
+		if patch.PasswordSessionID != 0 {
+			query += activePasswordSession
+			updateArgs = append(updateArgs, patch.PasswordSessionID)
+		}
+		res, err := dbt.ExecContext(ctx, query, updateArgs...)
 		if err != nil {
 			if isDuplicateKeyErr(err) || mysqldb.IsDuplicateKeyErr(err) {
 				return portscommon.ErrConflict
@@ -234,9 +260,12 @@ func (r *Repository) Update(ctx context.Context, userID uint64, patch portsiam.U
 			return err
 		}
 		if affected == 0 {
+			if patch.PasswordSessionID != 0 {
+				return portsiam.ErrSessionAuthorizationChanged
+			}
 			return portscommon.ErrNotFound
 		}
-		if patch.InvalidateSessions {
+		if invalidateSessions {
 			if _, err := dbt.ExecContext(ctx, `
 UPDATE user_sessions
 SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP
@@ -248,7 +277,7 @@ WHERE user_id = ? AND is_active = TRUE
 		return nil
 	}
 
-	if patch.InvalidateSessions {
+	if invalidateSessions {
 		if err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
 			return execUpdate(tx)
 		}); err != nil {
@@ -297,15 +326,16 @@ func (r *Repository) GetAuthByUsernameOrEmail(ctx context.Context, usernameOrEma
 		passwordHash   string
 		status         sql.NullString
 		forcePwdChange sql.NullBool
+		authGeneration uint64
 	)
 
 	err := r.db.QueryRowContext(ctx, `
 SELECT id, role_id, password_hash, status, force_password_change
-     , condominium_id
+     , condominium_id, auth_generation
 FROM users
 WHERE username = ? OR email = ?
 LIMIT 1
-`, usernameOrEmail, usernameOrEmail).Scan(&id, &roleID, &passwordHash, &status, &forcePwdChange, &condominiumID)
+`, usernameOrEmail, usernameOrEmail).Scan(&id, &roleID, &passwordHash, &status, &forcePwdChange, &condominiumID, &authGeneration)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return iam.UserAuth{}, portscommon.ErrNotFound
@@ -314,9 +344,10 @@ LIMIT 1
 	}
 
 	out := iam.UserAuth{
-		ID:           id,
-		RoleID:       roleID,
-		PasswordHash: passwordHash,
+		ID:             id,
+		RoleID:         roleID,
+		PasswordHash:   passwordHash,
+		AuthGeneration: authGeneration,
 	}
 	if condominiumID.Valid {
 		out.CondominiumID = uint64(condominiumID.Int64)
@@ -375,6 +406,7 @@ func scanUser(r rowScanner) (iam.User, error) {
 		lastLogin, passwordChangedAt sql.NullTime
 		forcePasswordChange          sql.NullBool
 		createdAt, updatedAt         sql.NullTime
+		authGeneration               uint64
 	)
 
 	err := r.Scan(
@@ -393,20 +425,22 @@ func scanUser(r rowScanner) (iam.User, error) {
 		&forcePasswordChange,
 		&createdAt,
 		&updatedAt,
+		&authGeneration,
 	)
 	if err != nil {
 		return iam.User{}, err
 	}
 
 	out := iam.User{
-		ID:         id,
-		Username:   username,
-		Email:      email,
-		FullName:   fullName,
-		RoleID:     roleID,
-		Department: scanNullString(department),
-		Phone:      scanNullString(phone),
-		AvatarURL:  scanNullString(avatarURL),
+		ID:             id,
+		Username:       username,
+		Email:          email,
+		FullName:       fullName,
+		RoleID:         roleID,
+		Department:     scanNullString(department),
+		Phone:          scanNullString(phone),
+		AvatarURL:      scanNullString(avatarURL),
+		AuthGeneration: authGeneration,
 	}
 	if condominiumID.Valid {
 		out.CondominiumID = uint64(condominiumID.Int64)

@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	portssecurity "github.com/macielcr7/vms-database/internal/application/port/security"
 	domainiam "github.com/macielcr7/vms-database/internal/domain/entity/iam"
 	portsiam "github.com/macielcr7/vms-database/internal/domain/repository/iam"
-	portssecurity "github.com/macielcr7/vms-database/internal/application/port/security"
 )
 
 type AuthenticateUserInput struct {
@@ -20,6 +20,7 @@ type AuthenticateUserOutput struct {
 	RoleID              uint64
 	CondominiumID       uint64
 	ForcePasswordChange bool
+	AuthGeneration      uint64
 }
 
 type AuthenticateUserUseCase struct {
@@ -62,5 +63,6 @@ func (uc AuthenticateUserUseCase) Execute(ctx context.Context, in AuthenticateUs
 		RoleID:              ua.RoleID,
 		CondominiumID:       ua.CondominiumID,
 		ForcePasswordChange: ua.ForcePasswordChange,
+		AuthGeneration:      ua.AuthGeneration,
 	}, nil
 }

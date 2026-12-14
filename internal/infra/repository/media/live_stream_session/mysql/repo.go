@@ -63,7 +63,7 @@ JOIN dvrs d ON d.id = s.dvr_id
 WHERE (? = 0 OR dvr_id = ?)
   AND (? = 0 OR camera_id = ?)
   AND (? = 0 OR d.condominium_id = ?)
-  AND (? = FALSE OR s.expires_at > ?)
+  AND (? = FALSE OR (s.stopped_at IS NULL AND s.expires_at > ?))
 `,
 		filter.DvrID,
 		filter.DvrID,
@@ -89,7 +89,7 @@ JOIN dvrs d ON d.id = s.dvr_id
 WHERE (? = 0 OR dvr_id = ?)
   AND (? = 0 OR camera_id = ?)
   AND (? = 0 OR d.condominium_id = ?)
-  AND (? = FALSE OR s.expires_at > ?)
+  AND (? = FALSE OR (s.stopped_at IS NULL AND s.expires_at > ?))
 ORDER BY %s
 LIMIT ? OFFSET ?
 `, orderBy),
@@ -128,14 +128,16 @@ func (r *Repository) Get(ctx context.Context, sessionID uint64) (media.LiveStrea
 	return r.getByID(ctx, sessionID)
 }
 
-func (r *Repository) Renew(ctx context.Context, sessionID uint64, p portsmedia.LiveStreamSessionRenewParams, now time.Time) (media.LiveStreamSession, error) {
+func (r *Repository) Renew(ctx context.Context, sessionID uint64, p portsmedia.LiveStreamSessionRenewParams) (media.LiveStreamSession, error) {
+	var renewed media.LiveStreamSession
 	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
 		current, err := getByIDForUpdate(ctx, tx, sessionID)
 		if err != nil {
 			return err
 		}
-		if !current.ExpiresAt.After(now.UTC()) {
-			return portscommon.ErrNotFound
+		now, err := activeSessionTime(ctx, tx, current)
+		if err != nil {
+			return err
 		}
 
 		streamID := current.StreamID
@@ -143,37 +145,41 @@ func (r *Repository) Renew(ctx context.Context, sessionID uint64, p portsmedia.L
 			streamID = strings.TrimSpace(*p.StreamID)
 		}
 
+		expiresAt := now.Add(time.Duration(p.TTLSeconds) * time.Second)
 		if _, err := tx.ExecContext(ctx, `
 UPDATE live_stream_sessions
-SET stream_id = ?, expires_at = ?, updated_at = UTC_TIMESTAMP()
+SET stream_id = ?, expires_at = ?, updated_at = ?
 WHERE id = ?
 `,
 			nullString(streamID),
-			p.ExpiresAt.UTC(),
+			expiresAt,
+			now,
 			sessionID,
 		); err != nil {
 			return err
 		}
 
 		current.StreamID = streamID
-		current.ExpiresAt = p.ExpiresAt.UTC()
+		current.ExpiresAt = expiresAt
+		current.UpdatedAt = now
+		renewed = current
 		return nil
 	})
 	if err != nil {
 		return media.LiveStreamSession{}, err
 	}
 
-	return r.getByID(ctx, sessionID)
+	return renewed, nil
 }
 
-func (r *Repository) UpdateStreamState(ctx context.Context, sessionID uint64, p portsmedia.LiveStreamSessionStreamStateParams, now time.Time) (media.LiveStreamSession, error) {
+func (r *Repository) UpdateStreamState(ctx context.Context, sessionID uint64, p portsmedia.LiveStreamSessionStreamStateParams) (media.LiveStreamSession, error) {
 	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
 		current, err := getByIDForUpdate(ctx, tx, sessionID)
 		if err != nil {
 			return err
 		}
-		if !current.ExpiresAt.After(now.UTC()) {
-			return portscommon.ErrNotFound
+		if _, err := activeSessionTime(ctx, tx, current); err != nil {
+			return err
 		}
 
 		if _, err := tx.ExecContext(ctx, `
@@ -200,6 +206,21 @@ WHERE id = ?
 	}
 
 	return r.getByID(ctx, sessionID)
+}
+
+func activeSessionTime(ctx context.Context, tx *mysqldb.Tx, item media.LiveStreamSession) (time.Time, error) {
+	// Evaluate the database clock after locking the row. MySQL fixes UTC_TIMESTAMP
+	// at statement start, which can precede a locking read by the entire lock wait.
+	// Read the stop marker from the locked row, independent of the DVR read view.
+	var now time.Time
+	var stopped bool
+	if err := tx.QueryRowContext(ctx, `SELECT UTC_TIMESTAMP(), stopped_at IS NOT NULL FROM live_stream_sessions WHERE id = ? FOR UPDATE`, item.ID).Scan(&now, &stopped); err != nil {
+		return time.Time{}, err
+	}
+	if stopped || !item.ExpiresAt.After(now) {
+		return time.Time{}, portscommon.ErrNotFound
+	}
+	return now.UTC(), nil
 }
 
 func (r *Repository) Delete(ctx context.Context, sessionID uint64) (portsmedia.DeleteLiveStreamSessionOutput, error) {
@@ -253,7 +274,7 @@ func (r *Repository) Expire(ctx context.Context, sessionID uint64) (portsmedia.D
 		}
 		// expires_at is TIMESTAMP(0). A fractional assignment can round up and
 		// leave a session active briefly after an explicit stop.
-		if _, err := tx.ExecContext(ctx, `UPDATE live_stream_sessions SET expires_at = LEAST(expires_at, UTC_TIMESTAMP()), updated_at = UTC_TIMESTAMP() WHERE id = ?`, sessionID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE live_stream_sessions SET stopped_at = COALESCE(stopped_at, UTC_TIMESTAMP()), expires_at = LEAST(expires_at, UTC_TIMESTAMP()), updated_at = UTC_TIMESTAMP() WHERE id = ?`, sessionID); err != nil {
 			return err
 		}
 		out.Deleted = true
@@ -361,6 +382,7 @@ func (r *Repository) CountActiveByCamera(ctx context.Context, cameraID uint64, n
 SELECT COUNT(*)
 FROM live_stream_sessions
 WHERE camera_id = ?
+  AND stopped_at IS NULL
   AND expires_at > ?
 `, cameraID, now.UTC()).Scan(&count); err != nil {
 		return 0, err
@@ -371,11 +393,11 @@ WHERE camera_id = ?
 // IsActive verifies the session against the database clock.
 func (r *Repository) IsActive(ctx context.Context, sessionID, cameraID uint64) (bool, error) {
 	var active bool
-	err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM live_stream_sessions WHERE id = ? AND camera_id = ? AND expires_at > UTC_TIMESTAMP(6))`, sessionID, cameraID).Scan(&active)
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM live_stream_sessions WHERE id = ? AND camera_id = ? AND stopped_at IS NULL AND expires_at > UTC_TIMESTAMP(6))`, sessionID, cameraID).Scan(&active)
 	return active, err
 }
 
-func (r *Repository) ListExpired(ctx context.Context, now time.Time, limit uint32) ([]media.LiveStreamSession, error) {
+func (r *Repository) ListExpired(ctx context.Context, now time.Time, condominiumID uint64, limit uint32) ([]media.LiveStreamSession, error) {
 	query := `
 SELECT
   s.id, s.dvr_id, s.camera_id, s.user_id, s.stream_id,
@@ -385,13 +407,14 @@ SELECT
 FROM live_stream_sessions s
 JOIN dvrs d ON d.id = s.dvr_id
 WHERE s.expires_at <= ?
-ORDER BY s.updated_at ASC, s.id ASC
 `
 	args := []any{now.UTC()}
-	if limit > 0 {
-		query += "LIMIT ?\n"
-		args = append(args, limit)
+	if condominiumID != 0 {
+		query += "AND d.condominium_id = ?\n"
+		args = append(args, condominiumID)
 	}
+	query += "ORDER BY s.updated_at ASC, s.id ASC\nLIMIT ?"
+	args = append(args, portscommon.NormalizeBatchLimit(limit, portsmedia.MaxExpiredLiveStreamSessions))
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -428,6 +451,8 @@ WHERE s.id = ?
 }
 
 func getByIDForUpdate(ctx context.Context, tx *mysqldb.Tx, sessionID uint64) (media.LiveStreamSession, error) {
+	// The DVR supplies the condominium. Mutations serialize on the session,
+	// and camera-wide cleanup takes its own camera lock.
 	row := tx.QueryRowContext(ctx, `
 SELECT
   s.id, s.dvr_id, s.camera_id, s.user_id, s.stream_id,
@@ -437,7 +462,7 @@ SELECT
 FROM live_stream_sessions s
 JOIN dvrs d ON d.id = s.dvr_id
 WHERE s.id = ?
-FOR UPDATE
+FOR UPDATE OF s
 `, sessionID)
 	return scanLiveStreamSession(row)
 }

@@ -8,10 +8,14 @@ import (
 
 	portsmedia "github.com/macielcr7/vms-database/internal/domain/repository/media"
 	mysqldb "github.com/macielcr7/vms-database/internal/infra/database/mysql"
+	periodmysql "github.com/macielcr7/vms-database/internal/infra/repository/media/period_recording/mysql"
 )
 
 // CreateInTx creates the recording and its storage path inside the caller's transaction.
 func CreateInTx(ctx context.Context, tx *mysqldb.Tx, p portsmedia.RecordingCreateParams) (uint64, string, error) {
+	if err := periodmysql.LockAndCheckAuto(ctx, tx, p.CameraID, p.StartTime, p.EndTime); err != nil {
+		return 0, "", err
+	}
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO recordings (
   dvr_id, camera_id, user_id, file_name, file_path, file_size, duration, start_time, end_time,

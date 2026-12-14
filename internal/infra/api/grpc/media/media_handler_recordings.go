@@ -2,11 +2,14 @@ package media
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 
 	usecaserecording "github.com/macielcr7/vms-database/internal/application/usecase/media/recording"
 	usecaserecordingschedule "github.com/macielcr7/vms-database/internal/application/usecase/media/recording_schedule"
+	domainmedia "github.com/macielcr7/vms-database/internal/domain/entity/media"
 	portscommon "github.com/macielcr7/vms-database/internal/domain/repository/common"
 	portsmedia "github.com/macielcr7/vms-database/internal/domain/repository/media"
 	grpcshared "github.com/macielcr7/vms-database/internal/infra/api/grpc/shared"
@@ -45,6 +48,9 @@ func (h *MediaHandler) CreateRecording(ctx context.Context, req *mediapb.CreateR
 		FilePath:        req.FilePath,
 	})
 	if err != nil {
+		if errors.Is(err, portscommon.ErrConflict) {
+			return nil, status.Error(codes.FailedPrecondition, "camera changed or period reserved")
+		}
 		if errors.Is(err, usecaserecording.ErrInvalidInput) {
 			return nil, grpcshared.InvalidArgument(err)
 		}
@@ -67,8 +73,13 @@ func (h *MediaHandler) ListRecordings(ctx context.Context, req *mediapb.ListReco
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	window, err := mediaTimeWindow(req.GetFrom(), req.GetTo())
+	if err != nil {
+		return nil, err
+	}
 	out, err := h.ucListRecording.Execute(ctx, usecaserecording.ListInput{
 		Filter: portsmedia.RecordingListFilter{
+			Window:        window,
 			DvrID:         req.GetDvrId(),
 			CameraID:      req.GetCameraId(),
 			CondominiumID: condominiumID,
@@ -91,9 +102,10 @@ func (h *MediaHandler) ListRecordings(ctx context.Context, req *mediapb.ListReco
 	}
 
 	resp := &mediapb.ListRecordingsResponse{
-		Page:    uint32(portscommon.NormalizePage(int(req.GetPage()))),
-		PerPage: uint32(portscommon.NormalizePerPage(int(req.GetPerPage()))),
-		Total:   out.Total,
+		TimeWindowApplied: window != nil,
+		Page:              uint32(portscommon.NormalizePage(int(req.GetPage()))),
+		PerPage:           uint32(portscommon.NormalizePerPage(int(req.GetPerPage()))),
+		Total:             out.Total,
 	}
 	for _, item := range out.Items {
 		resp.Items = append(resp.Items, mapMediaRecording(item))
@@ -126,6 +138,60 @@ func (h *MediaHandler) GetRecording(ctx context.Context, req *mediapb.GetRecordi
 	return &mediapb.GetRecordingResponse{Recording: mapMediaRecording(rec)}, nil
 }
 
+func (h *MediaHandler) ReserveRecordingContinuation(ctx context.Context, req *mediapb.ReserveRecordingContinuationRequest) (*mediapb.ReserveRecordingContinuationResponse, error) {
+	if _, err := h.GetRecording(ctx, &mediapb.GetRecordingRequest{Context: req.GetContext(), RecordingId: req.GetRecordingId()}); err != nil {
+		return nil, err
+	}
+	reservation, err := h.ucGetRecording.Repo.ReserveContinuation(ctx, req.GetRecordingId(), req.GetMinSeconds())
+	if errors.Is(err, portscommon.ErrNotFound) {
+		return nil, status.Error(codes.NotFound, "recording not found")
+	}
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	resp := &mediapb.ReserveRecordingContinuationResponse{
+		Claimed:          reservation.Claimed,
+		RemainingSeconds: reservation.RemainingSeconds,
+		Message:          reservation.Message,
+	}
+	if reservation.Recording.ID != 0 {
+		resp.Recording = mapMediaRecording(reservation.Recording)
+	}
+	return resp, nil
+}
+
+func (h *MediaHandler) UpdateRecordingContinuation(ctx context.Context, req *mediapb.UpdateRecordingContinuationRequest) (*mediapb.UpdateRecordingContinuationResponse, error) {
+	next, err := mapRecordingStatusToDB(req.GetStatus())
+	if err != nil || (next != "processing" && next != "completed" && next != "failed") {
+		return nil, status.Error(codes.InvalidArgument, "invalid recording continuation status")
+	}
+	token := req.GetStartToken()
+	if _, err := hex.DecodeString(token); err != nil || len(token) != 32 || req.GetContinuationGeneration() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid recording continuation identity")
+	}
+	if req.CapturedDurationMs != nil && (next != "completed" || !domainmedia.CapturedDurationValid(req.CapturedDurationMs)) {
+		return nil, status.Error(codes.InvalidArgument, "invalid captured_duration_ms")
+	}
+	frameRate := strings.TrimSpace(req.GetSourceFrameRate())
+	if len(frameRate) > 64 {
+		return nil, status.Error(codes.InvalidArgument, "invalid source_frame_rate")
+	}
+	if _, err := h.GetRecording(ctx, &mediapb.GetRecordingRequest{Context: req.GetContext(), RecordingId: req.GetRecordingId()}); err != nil {
+		return nil, err
+	}
+	result, err := h.ucGetRecording.Repo.UpdateContinuation(ctx, req.GetRecordingId(), portsmedia.RecordingContinuationUpdate{
+		Generation: req.GetContinuationGeneration(), StartToken: token, Status: next,
+		Message: strings.TrimSpace(req.GetStatusMessage()), SourceFrameRate: frameRate, CapturedDurationMS: req.CapturedDurationMs,
+	})
+	if errors.Is(err, portscommon.ErrNotFound) {
+		return nil, status.Error(codes.NotFound, "recording not found")
+	}
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &mediapb.UpdateRecordingContinuationResponse{Accepted: result.Accepted, Changed: result.Changed}, nil
+}
+
 func (h *MediaHandler) UpdateRecording(ctx context.Context, req *mediapb.UpdateRecordingRequest) (*mediapb.UpdateRecordingResponse, error) {
 	if req == nil || req.RecordingId == 0 {
 		return nil, status.Error(codes.InvalidArgument, "recording_id is required")
@@ -147,6 +213,7 @@ func (h *MediaHandler) UpdateRecording(ctx context.Context, req *mediapb.UpdateR
 
 	var patch portsmedia.RecordingUpdatePatch
 	patch.SourceFrameRate = req.SourceFrameRate
+	patch.CapturedDurationMS = req.CapturedDurationMs
 	if req.FileSize != nil {
 		v := req.GetFileSize()
 		patch.FileSize = &v
@@ -245,6 +312,7 @@ func (h *MediaHandler) UpdateRecording(ctx context.Context, req *mediapb.UpdateR
 	if !updated {
 		return nil, status.Error(codes.NotFound, "recording not found")
 	}
+	h.recoverConversionAlert(ctx, "recording", req.RecordingId, patch.OriginalDeleted, patch.ExpectedConversionStatus, patch.ExpectedConversionGeneration)
 	return &mediapb.UpdateRecordingResponse{Updated: true, Message: "ok"}, nil
 }
 

@@ -9,6 +9,8 @@ import (
 )
 
 type UpsertInput struct {
+	CreateOnly                    bool
+	UpdateOnly                    bool
 	ProviderKey                   string
 	Name                          string
 	Type                          string
@@ -43,6 +45,9 @@ func (uc UpsertUseCase) Execute(ctx context.Context, in UpsertInput) (domainiam.
 	if uc.Repo == nil {
 		return domainiam.IdentityProvider{}, fmt.Errorf("%w: repo is required", ErrInvalidInput)
 	}
+	if in.CreateOnly && in.UpdateOnly {
+		return domainiam.IdentityProvider{}, fmt.Errorf("%w: create_only and update_only are mutually exclusive", ErrInvalidInput)
+	}
 
 	provider := domainiam.IdentityProvider{
 		ProviderKey:         in.ProviderKey,
@@ -71,6 +76,9 @@ func (uc UpsertUseCase) Execute(ctx context.Context, in UpsertInput) (domainiam.
 	if provider.ProviderKey == "" || provider.Name == "" {
 		return domainiam.IdentityProvider{}, fmt.Errorf("%w: provider_key and name are required", ErrInvalidInput)
 	}
+	if !in.CreateOnly && !in.UpdateOnly && (provider.ClientID != "" || provider.ClientSecret != "" || provider.RedirectURL != "" || len(provider.Scopes) != 0) {
+		return domainiam.IdentityProvider{}, fmt.Errorf("%w: specifying a connection requires create_only or update_only", ErrInvalidInput)
+	}
 
 	var clientSecret *string
 	if in.ClientSecret != nil {
@@ -79,6 +87,8 @@ func (uc UpsertUseCase) Execute(ctx context.Context, in UpsertInput) (domainiam.
 	}
 
 	return uc.Repo.Upsert(ctx, portsiam.IdentityProviderUpsertParams{
+		CreateOnly:                    in.CreateOnly,
+		UpdateOnly:                    in.UpdateOnly,
 		ProviderKey:                   provider.ProviderKey,
 		Name:                          provider.Name,
 		Type:                          provider.Type,

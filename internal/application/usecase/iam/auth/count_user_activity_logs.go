@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	portsiam "github.com/macielcr7/vms-database/internal/domain/repository/iam"
 )
@@ -13,8 +14,9 @@ type activityLogCountRepository interface {
 }
 
 type CountUserActivityLogsInput struct {
-	UserID uint64
-	Action string
+	UserID       uint64
+	Action       string
+	CreatedSince time.Time
 }
 
 type CountUserActivityLogsUseCase struct {
@@ -27,7 +29,8 @@ func (uc CountUserActivityLogsUseCase) Execute(ctx context.Context, in CountUser
 	}
 
 	return uc.Repo.CountUserActivityLogs(ctx, portsiam.UserActivityLogListFilter{
-		UserID: in.UserID,
-		Action: strings.TrimSpace(in.Action),
+		UserID:       in.UserID,
+		Action:       strings.TrimSpace(in.Action),
+		CreatedSince: in.CreatedSince,
 	})
 }

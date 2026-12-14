@@ -15,8 +15,9 @@ type ListInput struct {
 }
 
 type ListOutput struct {
-	Items []domainiam.ExternalIdentity
-	Total uint64
+	Items       []domainiam.ExternalIdentity
+	Total       uint64
+	UniqueUsers uint64
 }
 
 type ListUseCase struct {
@@ -27,12 +28,12 @@ func (uc ListUseCase) Execute(ctx context.Context, in ListInput) (ListOutput, er
 	if uc.Repo == nil {
 		return ListOutput{}, fmt.Errorf("%w: repo is required", ErrInvalidInput)
 	}
-	items, total, err := uc.Repo.List(ctx, in.Filter, in.Pagination)
+	items, counts, err := uc.Repo.List(ctx, in.Filter, in.Pagination)
 	if err != nil {
 		return ListOutput{}, err
 	}
 	if items == nil {
 		items = []domainiam.ExternalIdentity{}
 	}
-	return ListOutput{Items: items, Total: total}, nil
+	return ListOutput{Items: items, Total: counts.Total, UniqueUsers: counts.UniqueUsers}, nil
 }

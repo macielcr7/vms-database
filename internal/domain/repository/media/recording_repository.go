@@ -23,6 +23,7 @@ type RecordingCreateParams struct {
 }
 
 type RecordingUpdatePatch struct {
+	CapturedDurationMS           *uint64
 	FileSize                     *uint64
 	SourceFrameRate              *string
 	DurationSeconds              *uint32
@@ -45,6 +46,7 @@ type RecordingUpdatePatch struct {
 }
 
 type RecordingListFilter struct {
+	Window        *TimeWindow
 	DvrID         uint64
 	CameraID      uint64
 	CondominiumID uint64
@@ -52,8 +54,33 @@ type RecordingListFilter struct {
 	Query         string
 }
 
+// RecordingContinuation is the persisted successor and the caller's start authorization.
+type RecordingContinuation struct {
+	Recording        domainmedia.Recording
+	Claimed          bool
+	RemainingSeconds uint32
+	Message          string
+}
+
+// RecordingContinuationUpdate carries the Engine's start identity and capture status.
+type RecordingContinuationUpdate struct {
+	CapturedDurationMS *uint64
+	Generation         uint64
+	StartToken         string
+	Status             string
+	Message            string
+	SourceFrameRate    string
+}
+
+type RecordingContinuationResult struct {
+	Accepted bool
+	Changed  bool
+}
+
 type RecordingRepository interface {
 	Create(ctx context.Context, p RecordingCreateParams) (domainmedia.Recording, error)
+	ReserveContinuation(ctx context.Context, recordingID uint64, minSeconds uint32) (RecordingContinuation, error)
+	UpdateContinuation(ctx context.Context, recordingID uint64, p RecordingContinuationUpdate) (RecordingContinuationResult, error)
 	List(ctx context.Context, filter RecordingListFilter, p portscommon.Pagination) ([]domainmedia.Recording, uint64, error)
 	Get(ctx context.Context, recordingID uint64) (domainmedia.Recording, error)
 	Update(ctx context.Context, recordingID uint64, patch RecordingUpdatePatch) (bool, error)

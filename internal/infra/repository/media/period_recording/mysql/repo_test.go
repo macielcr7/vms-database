@@ -25,40 +25,38 @@ func TestRepository_Create_InsertsPendingStatus(t *testing.T) {
 	end := time.Date(2026, time.March, 20, 12, 4, 0, 0, time.UTC)
 	releaseAt := time.Date(2026, time.March, 20, 12, 4, 59, 0, time.UTC)
 
-	mock.ExpectExec(regexp.QuoteMeta(`
-INSERT INTO period_recordings (
-  dvr_id, camera_id, user_id, start_time, end_time, release_at, status
-) VALUES (
-  ?, ?, ?, ?, ?, ?, 'pending'
-)
-`)).
-		WithArgs(
-			uint64(1),
-			uint64(2),
-			sql.NullInt64{Int64: 7, Valid: true},
-			start,
-			end,
-			releaseAt,
-		).
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT c.status=.*FOR UPDATE OF c FOR SHARE OF d").
+		WithArgs(2, 1, 0, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"eligible"}).AddRow(true))
+	mock.ExpectQuery("SELECT id FROM period_recordings WHERE camera_id=.*").
+		WithArgs(2, 1, start, end, false).
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT EXISTS.*FROM period_recordings").WillReturnRows(sqlmock.NewRows([]string{"blocked"}).AddRow(false))
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO period_recordings
+(dvr_id,camera_id,user_id,start_time,end_time,release_at,status,assisted_recovery)
+VALUES (?,?,?,?,?,?,'pending',?)`)).
+		WithArgs(1, 2, sql.NullInt64{Int64: 7, Valid: true}, start, end, releaseAt, nil).
 		WillReturnResult(sqlmock.NewResult(24, 1))
+	mock.ExpectCommit()
 	mock.ExpectQuery(regexp.QuoteMeta(`
-SELECT
-  p.id, p.dvr_id, p.camera_id, p.user_id, p.start_time, p.end_time, p.release_at, p.status, p.status_message,
-  COALESCE(d.condominium_id, 0) AS condominium_id,
-  p.replay_session_id, p.created_at, p.updated_at
-FROM period_recordings p
+SELECT` + periodRecordingColumns + `FROM period_recordings p
 JOIN dvrs d ON d.id = p.dvr_id
-WHERE p.id = ?
+` + periodRecordingReplayJoin + `WHERE p.id = ?
 `)).
 		WithArgs(uint64(24)).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "dvr_id", "camera_id", "user_id", "start_time", "end_time", "release_at", "status",
-			"status_message", "condominium_id", "replay_session_id", "created_at", "updated_at",
+			"status_message", "condominium_id", "replay_session_id", "created_at", "updated_at", "replay_id",
+			"replay_dvr_id", "replay_camera_id", "replay_status", "conversion_status", "mp4_file_path",
+			"mp4_file_size", "mp4_duration_seconds", "conversion_error", "original_deleted", "capture_generation",
+			"period_run_unstarted_for_id", "has_open_media_alert",
 		}).AddRow(
 			uint64(24), uint64(1), uint64(2), sql.NullInt64{Int64: 7, Valid: true},
 			start, end, releaseAt, "pending", sql.NullString{}, uint64(11), sql.NullInt64{},
 			time.Date(2026, time.March, 20, 12, 0, 0, 0, time.UTC),
 			time.Date(2026, time.March, 20, 12, 0, 0, 0, time.UTC),
+			sql.NullInt64{}, sql.NullInt64{}, sql.NullInt64{}, "", "", "", int64(0), float64(0), "", false, uint64(0), uint64(0), false,
 		))
 
 	item, err := repo.Create(context.Background(), portsmedia.PeriodRecordingCreateParams{
@@ -78,6 +76,9 @@ WHERE p.id = ?
 	if item.CondominiumID != 11 {
 		t.Fatalf("condominium_id=%d want 11", item.CondominiumID)
 	}
+	if item.MediaState != "not_started" {
+		t.Fatalf("media_state=%q want not_started", item.MediaState)
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("sql expectations: %v", err)
 	}
@@ -91,7 +92,7 @@ func TestRepository_UpdateStatus_ClearsReplaySessionIDWhenZero(t *testing.T) {
 	message := "released"
 	replaySessionID := uint64(0)
 
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE period_recordings SET status = ?, status_message = ?, replay_session_id = NULL WHERE id = ?")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE period_recordings SET status = ?, status_message = ?, replay_session_id = NULL WHERE id = ? AND auto_schedule_id IS NULL")).
 		WithArgs(status, message, uint64(24)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
@@ -119,13 +120,12 @@ func TestRepository_List_QualifiesStatusFilterWithTableAlias(t *testing.T) {
 	end := time.Date(2026, time.March, 20, 12, 4, 0, 0, time.UTC)
 	releaseAt := time.Date(2026, time.March, 20, 12, 4, 59, 0, time.UTC)
 
-	mock.ExpectQuery(regexp.QuoteMeta(`
-SELECT COUNT(*)
-FROM period_recordings p
+	listFrom := `FROM period_recordings p
 JOIN dvrs d ON d.id = p.dvr_id
-WHERE (? = 0 OR dvr_id = ?)
-  AND (? = 0 OR camera_id = ?)
-  AND (? = 0 OR user_id = ?)
+`
+	listWhere := `WHERE (? = 0 OR p.dvr_id = ?)
+  AND (? = 0 OR p.camera_id = ?)
+  AND (? = 0 OR p.user_id = ?)
   AND (? = 0 OR d.condominium_id = ?)
   AND (? = '' OR p.status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
   AND (? = '' OR (
@@ -133,39 +133,28 @@ WHERE (? = 0 OR dvr_id = ?)
     OR CAST(p.id AS CHAR) LIKE ?
     OR CAST(COALESCE(p.replay_session_id, 0) AS CHAR) LIKE ?
   ))
-`)).
+`
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(*) `+listFrom+listWhere)).
 		WithArgs(uint64(0), uint64(0), uint64(0), uint64(0), uint64(0), uint64(0), uint64(11), uint64(11), "pending", "pending", "", "%%", "%%", "%%").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(1)))
 
 	mock.ExpectQuery(regexp.QuoteMeta(`
-SELECT
-  p.id, p.dvr_id, p.camera_id, p.user_id, p.start_time, p.end_time, p.release_at, p.status, p.status_message,
-  COALESCE(d.condominium_id, 0) AS condominium_id,
-  p.replay_session_id, p.created_at, p.updated_at
-FROM period_recordings p
-JOIN dvrs d ON d.id = p.dvr_id
-WHERE (? = 0 OR dvr_id = ?)
-  AND (? = 0 OR camera_id = ?)
-  AND (? = 0 OR user_id = ?)
-  AND (? = 0 OR d.condominium_id = ?)
-  AND (? = '' OR p.status COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR))
-  AND (? = '' OR (
-    p.status_message COLLATE utf8mb4_unicode_ci LIKE ?
-    OR CAST(p.id AS CHAR) LIKE ?
-    OR CAST(COALESCE(p.replay_session_id, 0) AS CHAR) LIKE ?
-  ))
-ORDER BY p.status ASC, p.id DESC
+SELECT`+periodRecordingColumns+listFrom+periodRecordingReplayJoin+listWhere+` ORDER BY p.status ASC, p.id DESC
 LIMIT ? OFFSET ?
 `)).
 		WithArgs(uint64(0), uint64(0), uint64(0), uint64(0), uint64(0), uint64(0), uint64(11), uint64(11), "pending", "pending", "", "%%", "%%", "%%", 20, 0).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "dvr_id", "camera_id", "user_id", "start_time", "end_time", "release_at", "status",
-			"status_message", "condominium_id", "replay_session_id", "created_at", "updated_at",
+			"status_message", "condominium_id", "replay_session_id", "created_at", "updated_at", "replay_id",
+			"replay_dvr_id", "replay_camera_id", "replay_status", "conversion_status", "mp4_file_path",
+			"mp4_file_size", "mp4_duration_seconds", "conversion_error", "original_deleted", "capture_generation",
+			"period_run_unstarted_for_id", "has_open_media_alert",
 		}).AddRow(
 			uint64(24), uint64(1), uint64(2), sql.NullInt64{Int64: 7, Valid: true},
 			start, end, releaseAt, "pending", sql.NullString{}, uint64(11), sql.NullInt64{},
 			time.Date(2026, time.March, 20, 12, 0, 0, 0, time.UTC),
 			time.Date(2026, time.March, 20, 12, 0, 0, 0, time.UTC),
+			sql.NullInt64{}, sql.NullInt64{}, sql.NullInt64{}, "", "", "", int64(0), float64(0), "", false, uint64(0), uint64(0), false,
 		))
 
 	items, total, err := repo.List(

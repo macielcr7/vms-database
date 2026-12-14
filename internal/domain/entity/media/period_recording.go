@@ -20,6 +20,7 @@ type PeriodRecording struct {
 	Status          string
 	StatusMessage   string
 	ReplaySessionID uint64
+	MediaState      MediaState
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
