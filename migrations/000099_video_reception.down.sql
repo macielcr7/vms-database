@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS system_camera_video_reception_alert_state;
+DROP TABLE IF EXISTS system_camera_video_reception_sessions;
+DROP TABLE IF EXISTS system_camera_video_reception_hours;

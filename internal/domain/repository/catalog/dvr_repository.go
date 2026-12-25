@@ -2,16 +2,23 @@ package catalog
 
 import (
 	"context"
+	"errors"
 
 	domaincatalog "github.com/macielcr7/vms-database/internal/domain/entity/catalog"
 	portscommon "github.com/macielcr7/vms-database/internal/domain/repository/common"
 )
 
+// ErrDvrInUse prevents transferring an active DVR or its historical data.
+var ErrDvrInUse = errors.New("dvr_condominium_in_use")
+
+// ErrCondominiumUnavailable identifies an unknown or inactive destination.
+var ErrCondominiumUnavailable = errors.New("condominium unavailable")
+
 type DvrListFilter struct {
 	CondominiumID uint64
-	Status       string
-	Manufacturer string
-	Query        string
+	Status        string
+	Manufacturer  string
+	Query         string
 }
 
 type DvrCreateParams struct {
@@ -31,19 +38,25 @@ type DvrCreateParams struct {
 }
 
 type DvrUpdatePatch struct {
-	Name            *string
-	Description     *string
-	CondominiumID   *uint64
-	IPAddress       *string
-	Port            *int
-	Username        *string
-	Password        *string
-	Manufacturer    *string
-	Model           *string
-	FirmwareVersion *string
-	SerialNumber    *string
-	Status          *string
-	MaxChannels     *int
+	// Membership changes are explicit and authorized at write time. Compare
+	// the original scope under lock even when only editing another field.
+	ExpectedCondominiumID *uint64
+	ClearCondominium      bool
+	TransferUserID        uint64
+	TransferRoleID        uint64
+	Name                  *string
+	Description           *string
+	CondominiumID         *uint64
+	IPAddress             *string
+	Port                  *int
+	Username              *string
+	Password              *string
+	Manufacturer          *string
+	Model                 *string
+	FirmwareVersion       *string
+	SerialNumber          *string
+	Status                *string
+	MaxChannels           *int
 }
 
 type DvrReadRepository interface {

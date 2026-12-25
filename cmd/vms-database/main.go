@@ -407,6 +407,7 @@ func main() {
 		os.Exit(1)
 	}
 	metricsServer.Handler = observabilityHandler
+	a.SetReceptionRetention(systemAlertRepo)
 
 	if err := a.RunContext(ctx); err != nil {
 		logger.Error("app run failed", "err", err)

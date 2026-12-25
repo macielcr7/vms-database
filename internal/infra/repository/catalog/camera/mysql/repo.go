@@ -273,7 +273,17 @@ func (r *Repository) Update(ctx context.Context, cameraID uint64, patch portscat
 	}
 
 	args = append(args, cameraID)
-	res, err := r.db.ExecContext(ctx, "UPDATE cameras SET "+strings.Join(set, ", ")+" WHERE id = ?", args...)
+	query := "UPDATE cameras SET " + strings.Join(set, ", ") + " WHERE id = ?"
+	if patch.DvrID != nil {
+		// Moving a single channel must not transfer its old video history.
+		// Lock both memberships through the write, including unassigned DVRs.
+		query += ` AND EXISTS (
+ SELECT 1 FROM dvrs src JOIN dvrs dst ON dst.id=?
+ WHERE src.id=cameras.dvr_id AND src.condominium_id <=> dst.condominium_id FOR SHARE
+)`
+		args = append(args, *patch.DvrID)
+	}
+	res, err := r.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		if isDuplicateKeyErr(err) || mysqldb.IsDuplicateKeyErr(err) {
 			return catalog.Camera{}, portscommon.ErrConflict
@@ -291,6 +301,9 @@ func (r *Repository) Update(ctx context.Context, cameraID uint64, patch portscat
 				return catalog.Camera{}, portscommon.ErrNotFound
 			}
 			return catalog.Camera{}, getErr
+		}
+		if patch.DvrID != nil && current.DvrID != *patch.DvrID {
+			return catalog.Camera{}, portscommon.ErrForbidden
 		}
 		return current, nil
 	}

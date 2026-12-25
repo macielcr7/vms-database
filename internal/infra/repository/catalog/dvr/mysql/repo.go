@@ -58,7 +58,11 @@ ORDER BY id ASC
 }
 
 func (r *Repository) Get(ctx context.Context, dvrID uint64) (catalog.Dvr, error) {
-	row := r.db.QueryRowContext(ctx, `
+	return getDvr(ctx, r.db, dvrID)
+}
+
+func getDvr(ctx context.Context, db mysqldb.DBTX, dvrID uint64) (catalog.Dvr, error) {
+	row := db.QueryRowContext(ctx, `
 SELECT id, name, description, ip_address, port, username, password, manufacturer,
        model, firmware_version, serial_number, status, max_channels, created_at, updated_at, condominium_id
 FROM dvrs
@@ -228,13 +232,11 @@ func (r *Repository) Update(ctx context.Context, dvrID uint64, patch portscatalo
 			args = append(args, v)
 		}
 	}
-	if patch.CondominiumID != nil {
-		if *patch.CondominiumID == 0 {
-			set = append(set, "condominium_id = NULL")
-		} else {
-			set = append(set, "condominium_id = ?")
-			args = append(args, derefUint64(patch.CondominiumID))
-		}
+	if patch.ClearCondominium {
+		set = append(set, "condominium_id = NULL")
+	} else if patch.CondominiumID != nil {
+		set = append(set, "condominium_id = ?")
+		args = append(args, *patch.CondominiumID)
 	}
 	if patch.IPAddress != nil {
 		set = append(set, "ip_address = ?")
@@ -297,26 +299,26 @@ func (r *Repository) Update(ctx context.Context, dvrID uint64, patch portscatalo
 		args = append(args, derefInt(patch.MaxChannels))
 	}
 
-	if len(set) == 0 {
-		return r.Get(ctx, dvrID)
-	}
-
-	args = append(args, dvrID)
-	res, err := r.db.ExecContext(ctx, "UPDATE dvrs SET "+strings.Join(set, ", ")+" WHERE id = ?", args...)
-	if err != nil {
-		if isDuplicateKeyErr(err) || mysqldb.IsDuplicateKeyErr(err) {
-			return catalog.Dvr{}, portscommon.ErrConflict
+	var updated catalog.Dvr
+	err := mysqldb.WithTx(ctx, r.db, func(tx *mysqldb.Tx) error {
+		if err := guardDvrUpdate(ctx, tx, dvrID, patch); err != nil {
+			return err
 		}
-		return catalog.Dvr{}, err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return catalog.Dvr{}, err
-	}
-	if affected == 0 {
-		return catalog.Dvr{}, portscommon.ErrNotFound
-	}
-	return r.Get(ctx, dvrID)
+		if len(set) > 0 {
+			_, err := tx.ExecContext(ctx, "UPDATE dvrs SET "+strings.Join(set, ", ")+" WHERE id = ?", append(args, dvrID)...)
+			if isDuplicateKeyErr(err) || mysqldb.IsDuplicateKeyErr(err) {
+				return portscommon.ErrConflict
+			}
+			if err != nil {
+				return err
+			}
+		}
+		// MySQL reports zero affected rows for an idempotent update too.
+		var err error
+		updated, err = getDvr(ctx, tx, dvrID)
+		return err
+	})
+	return updated, err
 }
 
 func (r *Repository) Delete(ctx context.Context, dvrID uint64) (bool, error) {
@@ -364,13 +366,6 @@ func derefString(p *string) string {
 }
 
 func derefInt(p *int) int {
-	if p == nil {
-		return 0
-	}
-	return *p
-}
-
-func derefUint64(p *uint64) uint64 {
 	if p == nil {
 		return 0
 	}

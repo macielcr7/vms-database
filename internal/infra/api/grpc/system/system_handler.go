@@ -62,6 +62,8 @@ type SystemHandler struct {
 	ucGetDeviceHealthSnapshots    GetDeviceHealthSnapshotsExecutor
 	ucListFleetInventory          usecasedevicehealth.ListFleetInventoryUseCase
 	ucReportConnectivity          usecasedevicehealth.ReportConnectivityUseCase
+	ucReportReception             usecasedevicehealth.ReportReceptionUseCase
+	ucListReception               usecasedevicehealth.ListReceptionUseCase
 	ucReportStorage               usecasedevicehealth.ReportStorageUseCase
 	ucStorageIncidents            usecasestorageincident.UseCase
 	ucUpsertDeviceHealthSnapshots UpsertDeviceHealthSnapshotsExecutor
@@ -222,6 +224,8 @@ func NewSystemHandler(configRepo portssystem.SystemConfigRepository, alertRepo p
 	}
 	coverageRepo, _ := alertRepo.(portssystem.RecordingCoverageRepository)
 	connectivityRepo, _ := alertRepo.(portssystem.DeviceConnectivityRepository)
+	receptionWriter, _ := alertRepo.(portssystem.ReceptionWriter)
+	receptionReader, _ := alertRepo.(portssystem.ReceptionReader)
 	storageRepo, _ := alertRepo.(portssystem.DeviceStorageRepository)
 	storageIncidentRepo, _ := alertRepo.(portssystem.StorageIncidentRepository)
 	inventoryRepo, _ := alertRepo.(portssystem.FleetInventoryRepository)
@@ -255,6 +259,8 @@ func NewSystemHandler(configRepo portssystem.SystemConfigRepository, alertRepo p
 		ucListDeviceHealth:            usecasedevicehealth.ListUseCase{Repo: deviceHealthRepo},
 		ucGetDeviceHealthSnapshots:    usecasedevicehealth.GetSnapshotsUseCase{Repo: deviceHealthSnapshotRepo},
 		ucListFleetInventory:          usecasedevicehealth.ListFleetInventoryUseCase{Repo: inventoryRepo},
+		ucReportReception:             usecasedevicehealth.ReportReceptionUseCase{Repo: receptionWriter, OpenedNotifier: openedNotifier, ResolvedNotifier: resolvedNotifier},
+		ucListReception:               usecasedevicehealth.ListReceptionUseCase{Repo: receptionReader},
 		ucReportConnectivity:          usecasedevicehealth.ReportConnectivityUseCase{Repo: connectivityRepo, OpenedNotifier: openedNotifier, EscalatedNotifier: escalatedNotifier, ResolvedNotifier: resolvedNotifier},
 		ucReportStorage:               usecasedevicehealth.ReportStorageUseCase{Repo: storageRepo, OpenedNotifier: openedNotifier, ResolvedNotifier: resolvedNotifier},
 		ucStorageIncidents:            usecasestorageincident.UseCase{Repo: storageIncidentRepo},

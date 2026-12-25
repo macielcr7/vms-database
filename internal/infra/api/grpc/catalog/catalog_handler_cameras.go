@@ -240,6 +240,9 @@ func (h *CatalogHandler) UpdateCamera(ctx context.Context, req *catalogpb.Update
 
 	cam, err := h.ucUpdateCam.Execute(ctx, usecasecamera.UpdateInput{CameraID: req.CameraId, Patch: patch})
 	if err != nil {
+		if errors.Is(err, portscommon.ErrForbidden) {
+			return nil, status.Error(codes.PermissionDenied, "camera cannot move between condominiums")
+		}
 		if errors.Is(err, portscommon.ErrNotFound) {
 			return nil, status.Error(codes.NotFound, "camera not found")
 		}
