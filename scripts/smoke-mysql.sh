@@ -15,7 +15,10 @@ export MYSQL_ROOT_PASSWORD="$(random_hex)"
 export MYSQL_DATABASE=vms_smoke
 export MYSQL_USER=smoke_user
 export MYSQL_PASSWORD="$(random_hex)"
-export MYSQL_DSN="${MYSQL_USER}:${MYSQL_PASSWORD}@tcp(mysql:3306)/${MYSQL_DATABASE}?parseTime=true"
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  printf '::add-mask::%s\n' "$MYSQL_ROOT_PASSWORD" "$MYSQL_PASSWORD"
+fi
+export MYSQL_DSN="${MYSQL_USER}:${MYSQL_PASSWORD}@tcp(mysql:3306)/${MYSQL_DATABASE}?parseTime=true&loc=UTC"
 export MIGRATION_DATABASE_URL="mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@tcp(mysql:3306)/${MYSQL_DATABASE}?multiStatements=true"
 export VMS_DATABASE_MYSQL_HOST_PORT=0
 export VMS_DATABASE_GRPC_HOST_PORT=0
@@ -39,7 +42,7 @@ compose up --detach --build
 
 export VMS_DATABASE_SMOKE_GRPC_ADDR="$(compose port vms-database 50051)"
 mysql_address="$(compose port mysql 3306)"
-export VMS_DATABASE_SMOKE_MYSQL_DSN="${MYSQL_USER}:${MYSQL_PASSWORD}@tcp(${mysql_address})/${MYSQL_DATABASE}?parseTime=true"
+export VMS_DATABASE_SMOKE_MYSQL_DSN="${MYSQL_USER}:${MYSQL_PASSWORD}@tcp(${mysql_address})/${MYSQL_DATABASE}?parseTime=true&loc=UTC"
 
 echo "Checking a fresh schema and user provisioning"
 GOWORK=off go test -tags=integration -count=1 -run '^TestSmoke_ProvisionUser$' ./cmd/vms-database

@@ -24,8 +24,12 @@ func (uc UpdateUseCase) Execute(ctx context.Context, in UpdateInput) (domaincata
 	if in.DvrID == 0 {
 		return domaincatalog.Dvr{}, fmt.Errorf("%w: dvr_id is required", ErrInvalidInput)
 	}
+	if in.Patch.ClearCondominium && in.Patch.CondominiumID != nil {
+		return domaincatalog.Dvr{}, fmt.Errorf("%w: conflicting condominium fields", ErrInvalidInput)
+	}
 
 	dp := domaincatalog.DvrUpdatePatch{
+		CondominiumID:   in.Patch.CondominiumID,
 		Name:            in.Patch.Name,
 		Description:     in.Patch.Description,
 		IPAddress:       in.Patch.IPAddress,
@@ -45,18 +49,22 @@ func (uc UpdateUseCase) Execute(ctx context.Context, in UpdateInput) (domaincata
 	}
 
 	return uc.Repo.Update(ctx, in.DvrID, portscatalog.DvrUpdatePatch{
-		Name:            dp.Name,
-		Description:     dp.Description,
-		CondominiumID:   dp.CondominiumID,
-		IPAddress:       dp.IPAddress,
-		Port:            dp.Port,
-		Username:        dp.Username,
-		Password:        dp.Password,
-		Manufacturer:    dp.Manufacturer,
-		Model:           dp.Model,
-		FirmwareVersion: dp.FirmwareVersion,
-		SerialNumber:    dp.SerialNumber,
-		Status:          dp.Status,
-		MaxChannels:     dp.MaxChannels,
+		ExpectedCondominiumID: in.Patch.ExpectedCondominiumID,
+		ClearCondominium:      in.Patch.ClearCondominium,
+		TransferUserID:        in.Patch.TransferUserID,
+		TransferRoleID:        in.Patch.TransferRoleID,
+		Name:                  dp.Name,
+		Description:           dp.Description,
+		CondominiumID:         dp.CondominiumID,
+		IPAddress:             dp.IPAddress,
+		Port:                  dp.Port,
+		Username:              dp.Username,
+		Password:              dp.Password,
+		Manufacturer:          dp.Manufacturer,
+		Model:                 dp.Model,
+		FirmwareVersion:       dp.FirmwareVersion,
+		SerialNumber:          dp.SerialNumber,
+		Status:                dp.Status,
+		MaxChannels:           dp.MaxChannels,
 	})
 }

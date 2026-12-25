@@ -38,9 +38,9 @@ func (h *CatalogHandler) ListDvrs(ctx context.Context, req *catalogpb.ListDvrsRe
 	out, err := h.ucListDvrs.Execute(ctx, usecasedvr.ListInput{
 		Filter: portscatalog.DvrListFilter{
 			CondominiumID: condominiumID,
-			Status:       statusStr,
-			Manufacturer: req.GetManufacturer(),
-			Query:        p.Query,
+			Status:        statusStr,
+			Manufacturer:  req.GetManufacturer(),
+			Query:         p.Query,
 		},
 		Pagination: p,
 	})
@@ -80,9 +80,9 @@ func (h *CatalogHandler) CountDvrs(ctx context.Context, req *catalogpb.CountDvrs
 	total, err := h.ucCountDvrs.Execute(ctx, usecasedvr.CountInput{
 		Filter: portscatalog.DvrListFilter{
 			CondominiumID: condominiumID,
-			Status:       statusStr,
-			Manufacturer: req.GetManufacturer(),
-			Query:        req.GetQuery(),
+			Status:        statusStr,
+			Manufacturer:  req.GetManufacturer(),
+			Query:         req.GetQuery(),
 		},
 	})
 	if err != nil {
@@ -156,6 +156,22 @@ func (h *CatalogHandler) UpdateDvr(ctx context.Context, req *catalogpb.UpdateDvr
 		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	rc := req.GetContext()
+	if rc.GetCondominiumId() != 0 && current.CondominiumID == 0 {
+		return nil, status.Error(codes.NotFound, "dvr not found")
+	}
+	patch.ExpectedCondominiumID = &current.CondominiumID
+	if req.CondominiumId != nil && (req.GetClearCondominium() || req.GetCondominiumId() == 0) {
+		return nil, status.Error(codes.InvalidArgument, "use either a positive condominium_id or clear_condominium")
+	}
+	if req.GetClearCondominium() || req.CondominiumId != nil && req.GetCondominiumId() != current.CondominiumID {
+		if rc.GetSourceService() != "vms-gateway" || rc.GetUserId() == 0 || rc.GetRoleId() == 0 || rc.GetCondominiumId() != 0 {
+			return nil, status.Error(codes.PermissionDenied, "global administrator required")
+		}
+		patch.TransferUserID = rc.UserId
+		patch.TransferRoleID = rc.RoleId
+		patch.ClearCondominium = req.GetClearCondominium()
+	}
 	if req.Name != nil {
 		patch.Name = req.Name
 	}
@@ -210,6 +226,15 @@ func (h *CatalogHandler) UpdateDvr(ctx context.Context, req *catalogpb.UpdateDvr
 
 	d, err := h.ucUpdateDvr.Execute(ctx, usecasedvr.UpdateInput{DvrID: req.DvrId, Patch: patch})
 	if err != nil {
+		if errors.Is(err, portscatalog.ErrDvrInUse) {
+			return nil, status.Error(codes.FailedPrecondition, portscatalog.ErrDvrInUse.Error())
+		}
+		if errors.Is(err, portscatalog.ErrCondominiumUnavailable) {
+			return nil, status.Error(codes.InvalidArgument, "condominium unavailable")
+		}
+		if errors.Is(err, portscommon.ErrForbidden) {
+			return nil, status.Error(codes.PermissionDenied, "global administrator required")
+		}
 		if errors.Is(err, portscommon.ErrNotFound) {
 			return nil, status.Error(codes.NotFound, "dvr not found")
 		}

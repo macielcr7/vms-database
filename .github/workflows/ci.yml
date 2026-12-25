@@ -35,3 +35,5 @@ jobs:
         run: docker build --target runtime --tag vms-database:ci .
       - name: Construir imagem de migrações
         run: docker build --file Dockerfile.migrate --tag vms-database-migrate:ci .
+      - name: Validar provisionamento, catálogo e recepção com MySQL e gRPC
+        run: bash scripts/smoke-mysql.sh

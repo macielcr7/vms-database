@@ -26,12 +26,13 @@ const (
 )
 
 type App struct {
-	cfg           config.Config
-	db            *mysql.DB
-	srv           *grpc.Server
-	metricsServer *http.Server
-	readiness     *Readiness
-	shutdowners   []shutdowner
+	cfg                config.Config
+	db                 *mysql.DB
+	srv                *grpc.Server
+	metricsServer      *http.Server
+	readiness          *Readiness
+	shutdowners        []shutdowner
+	receptionRetention ReceptionRetention
 }
 
 type shutdowner interface {
@@ -115,6 +116,14 @@ func (a *App) serve(ctx context.Context, wg *sync.WaitGroup) error {
 		defer wg.Done()
 		a.readiness.monitor(ctx)
 	}()
+
+	if a.receptionRetention != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runReceptionRetention(ctx, a.receptionRetention)
+		}()
+	}
 
 	select {
 	case <-ctx.Done():
